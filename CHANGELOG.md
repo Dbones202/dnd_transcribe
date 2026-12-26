@@ -5,6 +5,42 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2026-12-25
+
+### Added
+- **Google Gemini Transcript Refinement & Concurrent Batching**:
+  - Added REST-based Google Gemini post-processing (`_refine_with_gemini`, `_send_gemini_batch_request`, `_process_gemini_chunk_adaptive`, `_split_transcript_line`) with structured JSON output keyed by strict 0-based line IDs (`type(id) is int`, rejecting `bool`, duplicates, and out-of-range IDs) so timestamps, speakers, and line alignment cannot drift.
+  - Dispatches Gemini batches concurrently via `ThreadPoolExecutor` (`GEMINI_CONCURRENCY`, default `4`, `GEMINI_BATCH_SIZE=250`, default model `gemini-4-hydrogen`), preserving deterministic input line order, retrying transient HTTP `429`/`500`/`502`/`503`/`504` and dropped connections (`OSError`/`HTTPException`) with numeric and RFC 7231 `Retry-After` backoff, and tripping an immediate shared abort event on fatal/exhausted errors without request amplification.
+  - Captures `promptTokenCount`, `candidatesTokenCount`, and `thoughtsTokenCount` into AI Diff reports (`generate_ai_diff`) alongside active provider, glossary status, dry-run, and skip/abort metadata.
+- **Explicit Paid-API Safety Guard & Dry-Run Mode**:
+  - Default LLM provider is now `lmstudio` (local/free) even when `GEMINI_API_KEY` is configured in `.env`.
+  - Paid Gemini calls require explicit opt-in (`--allow-paid-api`, `DND_ALLOW_PAID_API=1`, interactive TTY `[y/N]`, or GUI confirmation modal) and are blocked safely in non-interactive runs (`paid_api_guard`).
+  - Added `--dry-run-llm` / `dry_run` preview mode estimating batches and per-batch system+glossary prompt tokens with zero HTTP requests and zero file overwrites.
+- **Campaign Glossary Context Injection**:
+  - Added `_load_campaign_glossary` (`--glossary`, `DND_GLOSSARY_PATH`, `glossary.txt`, `glossary.md`) injected into both Gemini and LM Studio refinement prompts.
+  - Added starter template [`glossary.example.md`](glossary.example.md) and ignored personal `glossary.md`/`glossary.txt` in `.gitignore`.
+- **Pipeline Hot-Path Speedups (Estimated ~50–60% End-to-End Runtime Cut)**:
+  - **cuDNN Startup Self-Test (`configure_cudnn_safely`)**: Replaced hardcoded `torch.backends.cudnn.enabled = False` with a lazy 1-tensor `Conv1d`/`Conv2d`/`LSTM` CUDA probe (enabling cuDNN + TF32 when verified, auto-falling back to disabled cuDNN on error, overridable via `DND_DISABLE_CUDNN=1`). Verified passing on RTX 5060 Ti (`sm_120`, cuDNN `92000`).
+  - **Single-Pass FFmpeg Pipe (`load_and_normalize_audio`)**: Streams `dynaudnorm=f=150:g=15` directly into 16 kHz mono float32 PCM via `np.frombuffer` without `shell=True`, eliminating the ~1 GB intermediate WAV write and second FFmpeg decode.
+  - **Optimized WhisperX & Diarization Tuning**: Updated defaults to `compute_type="int8_float16"`, `BATCH_SIZE=16`, `beam_size=2`, `DIARIZE_SEGMENTATION_BATCH_SIZE=64`, and `DIARIZE_EMBEDDING_BATCH_SIZE=32` (with automatic CUDA OOM retry ladder `(16, 16) -> CPU` handling PyAnnote 4.0.4 `MemoryError` and `torch.cuda.OutOfMemoryError`).
+  - **Diarization Embedding Reuse & Calibrated Matching (`match_speaker_embedding`)**: Passes `return_embeddings=True`, `min_speakers`, `max_speakers`, and live `progress_callback` to PyAnnote diarization, reusing 256-dim WeSpeaker centroids directly for Voice Library cosine matching without reloading a separate WeSpeaker model (lazy fallback only if missing), and calibrates auto-matching to `threshold=0.62` with a `margin=0.08` top-1 vs top-2 ambiguity guard.
+- **Data-Loss Prevention, Atomic Writes & Cancellation**:
+  - Added `_atomic_write_text` with `WinError 5` retry + non-clobbering `_saved_<timestamp>` fallback.
+  - Dry-run, blocked, offline, failed, or cancelled refinements never overwrite existing refined/diff files; aborted partial refinements (Gemini or LM Studio) preserve existing complete files and write to `*_session_log_refined_partial.md` / `*_ai_diff_partial.md`.
+  - Pre-diarization checkpoint writes to a separate `*_session_log_checkpoint.md` (cleaned up on normal completion) so diarization crashes or speaker-ID cancellation never overwrite an existing labelled `*_session_log_raw.md` or `*_session_log.md`.
+  - Re-refining a refined file (case-insensitively including `.MD`) outputs to `*_session_log_re_refined.md` and `*_ai_diff_re_refined.md`.
+  - Wired `cancellation_token` across all pipeline phases, Gemini/LM Studio batches, and both GUI tabs.
+- **GUI (`dnd_gui.py`) & Tool Bench (`main.py`) Parity**:
+  - Added LLM Provider selector (`LM Studio` / `Google Gemini` / `Auto`), Campaign Glossary picker, Dry-Run toggle, Min/Max Speakers fields, Tab 2 Stop button (separate `refine_cancellation_event`), Paid-API confirmation dialogs, `Gemini: Key Ready` header badge, and `cuDNN Acceleration` / `Google Gemini API Key` diagnostics rows.
+  - Added full v1.5.0 parameter support in `main.py`, strict `_parse_bool` (preventing `"false"` from authorizing paid calls and fail-safing unrecognized `dry_run` values to dry run), thread-safe stdout JSON isolation, and partial/fallback-batch reporting.
+- **Offline Automated Test Suite**:
+  - Added `pytest.ini` and 149 strictly offline unit & regression tests under `tests/` with hard network blocking and environment/filesystem isolation.
+
+### Fixed
+- **GUI Diagnostics Thread-Safety Bug (`dnd_gui.py`)**: Routed all header badge updates and dialogs from background threads through `pipeline_queue` / `after(0, ...)`, fixing `RuntimeError: main thread is not in main loop` on Tab 4.
+- **Tool Bench Parameter & Hygiene Bugs (`main.py`)**: Fixed `transcribe_session` LLM `batch_size` default (`8` -> `25`), removed `HF_TOKEN` prefix/suffix `preview` from diagnostics output, fixed `_prog_cb` scaling bug (`0.5%` -> `50%`), and returned `""` on EOF/empty stdin in `_speaker_identify_cb` so closed stdin can never poison `voice_library/`.
+- **CLI & Token Accounting Fixes (`dnd_transcribe.py`)**: Fixed missing `api_url` forwarding in CLI `run_dnd_session`, fixed adaptive Gemini token summation across split sub-batches, isolated per-speaker fallback errors so already-identified speaker labels are never lost, and added `graphify-out/` to `.gitignore`.
+
 ## [1.4.0] - 2026-10-14
 
 ### Added
