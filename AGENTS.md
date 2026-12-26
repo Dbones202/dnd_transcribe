@@ -42,3 +42,8 @@ This project is indexed by GitNexus as **dnd_transcribe** (265 symbols, 535 rela
 | Index, status, clean, wiki CLI commands | `.claude/skills/gitnexus/gitnexus-cli/SKILL.md` |
 
 <!-- gitnexus:end -->
+
+## Project Execution Rules
+
+- **Never assume non-interactive mode or skip interactive prompts** (especially speaker identification in `dnd_transcribe.py`) without asking the user first.
+- **Never trigger paid API runs** (e.g., Gemini refinement on a full session) when interactive speaker labeling or options are ambiguous—confirm with the user before running.

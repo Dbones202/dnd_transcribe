@@ -46,29 +46,32 @@ python run_gui.py
 ```
 
 ### 🌟 GUI Features:
-- **🎙️ Transcription Studio**: Visual pipeline stepper, audio file browser, GPU/CPU toggles, normalization controls, LM Studio connection tester, and live colored terminal console.
+- **🎙️ Transcription Studio**: Visual pipeline stepper, audio file browser, GPU/CPU toggles, dynamic normalization toggle, WhisperX & LLM batch controls, optional **Min/Max Speakers** hints, **LLM Provider** selector (`LM Studio`, `Google Gemini`, `Auto`), **Campaign Glossary** file picker, working **Stop Pipeline** cancellation, and live colored terminal console.
 - **Interactive Speaker Identification Modal**: Pops up an audio playback modal with replay controls, enrolled speaker dropdown, new speaker name input, optional **Roleplay Voice / Persona** field, **"Confirm & Train"**, and **"Best Guess (Don't Train)"** actions.
-- **🤖 AI Refinement & Diff Viewer**: Standalone transcript refinement and side-by-side / line-by-line diff inspection table.
+- **🤖 AI Refinement & Diff Viewer**: Standalone transcript refinement supporting LM Studio or Google Gemini, **Dry Run (estimate tokens only)** preview, Campaign Glossary selection, cancellation Stop button, and side-by-side / line-by-line diff inspection table.
 - **🎓 Voice Library Manager**: Search, rename (with alphanumeric and underscore support), or delete `.npy` voice models, and harvest voices from edited transcripts.
-- **⚙️ System Diagnostics**: Real-time inspection of CUDA GPU acceleration, VRAM, WhisperX, FFmpeg, Hugging Face Token, and LM Studio server status.
+- **⚙️ System Diagnostics**: Thread-safe real-time inspection of CUDA GPU acceleration, **cuDNN version**, VRAM, WhisperX, FFmpeg, Hugging Face Token, **Google Gemini API Key** status badge, and LM Studio server health.
 
 ---
 
 ## 🧰 Donovan's Tool Bench Integration (`main.py`)
 
-This repository includes a standardized `main.py` entry point implementing the [Tool Bench Module Specification](MODULE_DEVELOPER_GUIDE.md). Donovan's Tool Bench supervises processes, passes parameters via CLI flags or `stdin`, and captures real-time progress, logs, interactive prompts (with base64 inline audio streaming for zero-config browser playback), and results via line-delimited JSON IPC.
+This repository includes a standardized `main.py` entry point implementing the [Tool Bench Module Specification](MODULE_DEVELOPER_GUIDE.md). Donovan's Tool Bench supervises processes, passes parameters via CLI flags or `stdin`, and captures real-time progress, logs, interactive prompts (with base64 inline audio streaming for zero-config browser playback), and results via thread-safe line-delimited JSON IPC.
 
 ### Running via Tool Bench Entry Point
 
 ```powershell
-# Run system diagnostics
+# Run system diagnostics (GPU, cuDNN, FFmpeg, HF/Gemini readiness, glossary, LM Studio)
 python main.py system-diagnostics
 
-# Run full session transcription with JSON parameters
-python main.py transcribe-session --params '{"audio_path": "audio_files/session_1.wav", "skip_llm": false, "device_diarize": "cuda"}'
+# Run full session transcription with JSON parameters (LM Studio default; Gemini requires explicit opt-in)
+python main.py transcribe-session --params '{"audio_path": "audio_files/session_1.wav", "skip_llm": false, "device_diarize": "cuda", "min_speakers": 4, "max_speakers": 7}'
 
-# Or pipe parameters through stdin
-'{"transcript_path": "transcripts/session_raw.md", "batch_size": 25}' | python main.py refine-transcript
+# Preview Gemini token usage without spending tokens (dry run)
+'{"transcript_path": "transcripts/session_raw.md", "provider": "gemini", "dry_run": true}' | python main.py refine-transcript
+
+# Refine with LM Studio (local/free) or Google Gemini (requires allow_paid_api: true)
+'{"transcript_path": "transcripts/session_raw.md", "provider": "lmstudio", "batch_size": 25}' | python main.py refine-transcript
 
 # Extract and harvest voice models from an annotated transcript
 '{"transcript_path": "transcripts/session_refined.md", "audio_path": "audio_files/session_1.wav"}' | python main.py voice-training
@@ -78,10 +81,10 @@ python main.py transcribe-session --params '{"audio_path": "audio_files/session_
 
 | Task ID | Description | Key Parameters |
 |---|---|---|
-| `transcribe-session` | Full audio normalization, WhisperX transcription, PyAnnote diarization, interactive speaker prompts, and optional LLM refinement. | `audio_path`, `skip_llm`, `device_diarize`, `batch_size`, `whisper_batch_size`, `output_dir` |
-| `refine-transcript` | Standalone AI refinement of an existing markdown transcript, plus automated AI diff report. | `transcript_path`, `api_url`, `batch_size`, `generate_diff` |
+| `transcribe-session` | Single-pass FFmpeg normalization, WhisperX transcription, PyAnnote diarization (with embedding reuse & OOM recovery), interactive speaker prompts, and optional AI refinement. | `audio_path`, `skip_llm`, `provider`, `allow_paid_api`, `dry_run`, `glossary_path`, `device_diarize`, `batch_size` (default `25`), `whisper_batch_size` (default `16`), `min_speakers`, `max_speakers`, `output_dir` |
+| `refine-transcript` | Standalone AI refinement (LM Studio or Gemini) of an existing markdown transcript, with dry-run estimation, partial-save protection, and AI diff report. | `transcript_path`, `provider`, `allow_paid_api`, `dry_run`, `glossary_path`, `api_url`, `batch_size`, `gemini_model`, `gemini_batch_size`, `gemini_concurrency`, `generate_diff` |
 | `voice-training` | Extract speaker voice prints from edited transcript and audio waveform into `voice_library/`. | `transcript_path`, `audio_path`, `voice_library_dir` |
-| `system-diagnostics` | Probe PyTorch CUDA, GPU VRAM, FFmpeg PATH resolution, Hugging Face Token, voice profiles, and LM Studio server health. | `api_url` |
+| `system-diagnostics` | Probe PyTorch CUDA, cuDNN version, GPU VRAM, FFmpeg PATH resolution, Hugging Face & Gemini key readiness (redacted), campaign glossary detection, voice profiles, and LM Studio server health. | `api_url`, `glossary_path` |
 
 ---
 
@@ -97,7 +100,7 @@ To start transcribing a D&D session recording from the command line:
    *(If omitted, the script will prompt you interactively for the recording path).*
 3. **Interactive Prompts**:
    - **CPU vs GPU Diarization**: You'll be asked if you want to run speaker diarization on CPU instead of GPU. Press `Enter` (default is GPU) unless you run out of GPU VRAM (CUDA errors).
-   - **Interactive Speaker Identification**: During transcription, the tool checks speaker audio prints against `voice_library/` using L2-normalized cosine distance. If it doesn't find a confident match (>= 88%), it will play an audio snippet of the unknown speaker (`winsound`) and prompt you:
+   - **Interactive Speaker Identification**: During transcription, the tool reuses PyAnnote's 256-dim WeSpeaker diarization embeddings directly against `voice_library/` using L2-normalized cosine similarity (calibrated threshold `>= 62%` with a `>= 8%` margin between top-1 and top-2 candidates to prevent ambiguous cross-matches). If a speaker needs confirmation, it plays an audio snippet (`winsound`) and prompts you:
      - **Standard Player**: Enter the player name (e.g. `Shaun`).
      - **Roleplay Voice / Persona**: Enter `Shaun (goblin)` or `Shaun/goblin` to save a dedicated persona profile (`Shaun__goblin.npy`) while cleanly mapping to `Shaun (goblin)` in the transcript.
      - **Best Guess (`bg`)**: Append `bg` or `(bg)` (e.g. `Shaun bg` or `Shaun (goblin) (bg)`), or click **"Best Guess (Don't Train)"** in the GUI. The name is assigned to the transcript, but voice training is bypassed so uncertain guesses never corrupt your voice models.
@@ -154,40 +157,65 @@ The script scans the markdown file, extracts audio segments where named speakers
 
 ---
 
-## 🤖 Local LLM Transcript Refinement & Diff Evaluation
+## 🤖 AI Transcript Refinement (LM Studio & Google Gemini), Campaign Glossary & Safety Guard
 
-`dnd_transcribe.py` supports post-processing via **LM Studio** using local models like **Gemma 4 / 4B** or **Llama 3**.
+`dnd_transcribe.py` supports post-processing via **LM Studio** (local/free, **default**) or **Google Gemini** (concurrent structured-JSON REST batching, explicit paid opt-in).
 
-### How It Works
-* After WhisperX and PyAnnote finish and free GPU VRAM, the script checks if LM Studio is running on `http://localhost:1234/v1`.
-* If detected, it sends transcript batches to the LLM to correct D&D homophones (e.g. *"man to core"* $\rightarrow$ *"manticore"*, *"tea fling"* $\rightarrow$ *"tiefling"*), fix punctuation, and clean up audio stutter repetitions while keeping **100% of line order, dialogue, timestamps, and speaker tags**.
-* **Pre-AI & Post-AI Isolation**: The raw transcript is **always** saved to `_session_log_raw.md` first. The refined transcript is saved to `_session_log_refined.md`, and a diff report is generated at `_ai_diff.md` so you can evaluate the value of the AI edits.
+### Paid-API Safety Guard (Default Safe)
+* Even if `GEMINI_API_KEY` is present in `.env`, the default provider is **`lmstudio`** (local & free) — paid Gemini calls **never** fire automatically without your consent.
+* To run Gemini refinement, pass `--provider gemini` and either confirm interactively at the `[y/N]` prompt, pass `--allow-paid-api`, or set `DND_ALLOW_PAID_API=1`. Non-interactive runs without opt-in are blocked safely (`paid_api_guard`) and never overwrite existing refined files.
+* Use `--dry-run-llm` to preview batch count, glossary status, and estimated prompt tokens with zero HTTP requests.
+
+### Campaign Glossary (`glossary.md`)
+* Copy [`glossary.example.md`](glossary.example.md) to `glossary.md` (or `glossary.txt`) in the project root — both personal files are gitignored — or pass `--glossary path/to/glossary.md` / set `DND_GLOSSARY_PATH`.
+* When present, the glossary is automatically injected into **both** Gemini and LM Studio prompts so campaign-specific character names, NPCs, locations, and spells are spelled consistently.
+
+### Performance & Pipeline Speedups (v1.5.0)
+* **Concurrent Gemini Batching**: Dispatches up to `4` parallel structured-JSON batches (`GEMINI_CONCURRENCY`, `GEMINI_BATCH_SIZE=250`) while preserving exact deterministic line order, retrying transient `429`/`500`/`502`/`503`/`504` and connection drops, and saving partial progress safely (`*_refined_partial.md`) without overwriting complete files on mid-run aborts.
+* **cuDNN Self-Test**: Replaces the hardcoded cuDNN disable with a lazy startup `Conv1d`/`Conv2d`/`LSTM` probe (verified passing on RTX 5060 Ti `sm_120` with cuDNN 9.20; override with `DND_DISABLE_CUDNN=1`).
+* **Single-Pass FFmpeg Pipe**: Streams `dynaudnorm` directly into 16 kHz mono PCM memory (`np.frombuffer`) with zero intermediate 1 GB temp WAV.
+* **WhisperX & Diarization Defaults**: Uses `int8_float16` (`WHISPER_COMPUTE_TYPE`), `batch_size=16` (`WHISPER_BATCH_SIZE`), `beam_size=2` (`WHISPER_BEAM_SIZE`), diarization `segmentation_batch_size=64` / `embedding_batch_size=32` with automatic CUDA OOM recovery (`16 -> CPU`), and reuses diarization WeSpeaker embeddings directly.
 
 ### Commands & Options
-* **Standard Transcription (LLM Enabled if active)**:
+* **Standard Transcription (Local LM Studio by default)**:
   ```powershell
   python dnd_transcribe.py -a audio_files/session_1.wav
+  ```
+* **Transcription with Speaker Hints & Custom Glossary**:
+  ```powershell
+  python dnd_transcribe.py -a audio_files/session_1.wav --min-speakers 4 --max-speakers 7 --glossary glossary.md
   ```
 * **Fast Transcription (Skip LLM Post-Processing)**:
   ```powershell
   python dnd_transcribe.py -a audio_files/session_1.wav --no-llm
   ```
-* **Standalone AI Refinement** (Refine an existing raw transcript without re-running audio):
+* **Dry-Run Gemini Token Estimate (Zero Cost / Zero Writes)**:
   ```powershell
-  python dnd_transcribe.py --refine "transcripts/my_session_session_log_raw.md"
+  python dnd_transcribe.py --refine "transcripts/my_session_session_log_raw.md" --provider gemini --dry-run-llm
+  ```
+* **Standalone Gemini Refinement (Explicit Paid Opt-In)**:
+  ```powershell
+  python dnd_transcribe.py --refine "transcripts/my_session_session_log_raw.md" --provider gemini --allow-paid-api --glossary glossary.md
   ```
 * **Compare Any Two Transcripts** (Generate an AI Diff Report between raw and refined files):
   ```powershell
   python dnd_transcribe.py --diff "transcripts/session_raw.md" "transcripts/session_refined.md"
   ```
-* **Custom Batch Size & API Endpoint**:
+* **Custom Batch Size, API Endpoint & Output Directory**:
   ```powershell
-  python dnd_transcribe.py --refine "transcripts/session_raw.md" --batch-size 75 --api-url "http://localhost:1234/v1"
-  ```
-* **Custom Output Directory**:
-  ```powershell
+  python dnd_transcribe.py --refine "transcripts/session_raw.md" --batch-size 25 --api-url "http://localhost:1234/v1"
   python dnd_transcribe.py -a audio_files/session_1.wav -o "D:/MyDnDTranscripts"
   ```
+
+---
+
+## 🧪 Running Automated Tests (Offline)
+
+The repository includes an offline `pytest` suite (`tests/`, configured via `pytest.ini`) that blocks live network requests and tests Gemini concurrency, retry/abort guards, paid-API safety, campaign glossary injection, single-pass FFmpeg piping, cuDNN self-test fallback, voice matching, OOM recovery, overwrite protection, GUI callbacks, and Tool Bench IPC:
+
+```powershell
+.\venv\Scripts\python.exe -m pytest -v
+```
 
 ---
 
@@ -217,12 +245,17 @@ Before feeding session audio to WhisperX, prepping audio in Audacity ensures max
 
 ## ⚙️ Configuration & Prerequisites
 
-- **LM Studio (Optional)**: Start LM Studio's Local Server on port `1234` with Gemma 4 / 4B loaded for automated transcript refinement.
+- **LM Studio (Default Local LLM)**: Start LM Studio's Local Server on port `1234` with a loaded model for free local transcript refinement.
+- **Google Gemini API (Optional Paid Cloud Refinement)**: Add `GEMINI_API_KEY` to `.env` and explicitly opt in via `--provider gemini` + `--allow-paid-api` (or `DND_ALLOW_PAID_API=1`). Optional tuning variables: `GEMINI_MODEL` (default `gemini-4-hydrogen`), `GEMINI_BATCH_SIZE` (`250`), `GEMINI_CONCURRENCY` (`4`), `DND_GLOSSARY_PATH`.
 - **Hugging Face Token**: Speaker diarization uses PyAnnote. Ensure you have a `.env` file in the root directory containing your Hugging Face read token:
   ```env
   HF_TOKEN="hf_your_token_here"
+  # Optional: Google Gemini refinement (explicit opt-in required at runtime)
+  # GEMINI_API_KEY="your_key_here"
+  # GEMINI_MODEL="gemini-4-hydrogen"
+  # DND_GLOSSARY_PATH="glossary.md"
   ```
-- **FFmpeg**: Required for audio normalization. Ensure FFmpeg is installed on your Windows system and added to your system's `PATH`.
+- **FFmpeg**: Required for single-pass audio normalization. Ensure FFmpeg is installed on your Windows system and added to your system's `PATH`.
 - **GPU Check**: You can verify that Python can access your NVIDIA GPU by running:
   ```powershell
   python verify_gpu.py

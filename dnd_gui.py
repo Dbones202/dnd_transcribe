@@ -25,6 +25,25 @@ _venv_scripts = os.path.join(_script_dir, "venv", "Scripts")
 if os.path.exists(_venv_scripts) and _venv_scripts not in os.environ.get("PATH", ""):
     os.environ["PATH"] = _venv_scripts + os.pathsep + os.environ.get("PATH", "")
 
+# Load environment variables (.env) early so diagnostics reflect configured keys before backend import
+try:
+    from dotenv import load_dotenv
+    load_dotenv(os.path.join(_script_dir, ".env"))
+except ImportError:
+    pass
+
+# LLM provider display options -> backend provider keys
+LLM_PROVIDER_OPTIONS = [
+    "LM Studio (Local)",
+    "Google Gemini (Paid API)",
+    "Auto (LM Studio -> Gemini)",
+]
+LLM_PROVIDER_MAP = {
+    "LM Studio (Local)": "lmstudio",
+    "Google Gemini (Paid API)": "gemini",
+    "Auto (LM Studio -> Gemini)": "auto",
+}
+
 # Lazy import helper for backend
 _backend = None
 def get_backend():
@@ -296,13 +315,12 @@ class SpeakerIdentifyModal(tk.Toplevel):
 
         def _worker():
             try:
-                self.btn_play.config(text="🔊 Playing...")
+                self.after(0, lambda: self.winfo_exists() and self.btn_play.config(text="🔊 Playing..."))
                 winsound.PlaySound(self.clip_path, winsound.SND_FILENAME)
             except Exception:
                 pass
             finally:
-                if self.winfo_exists():
-                    self.btn_play.config(text="▶️ Replay Sample")
+                self.after(0, lambda: self.winfo_exists() and self.btn_play.config(text="▶️ Replay Sample"))
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -346,12 +364,19 @@ class DnDTranscribeApp(tk.Tk):
         self.is_running = False
         self.current_worker = None
         self.cancellation_event = threading.Event()
+        self.refine_cancellation_event = threading.Event()
+        self._pending_sync_events = []
+        self._pending_sync_lock = threading.Lock()
+        self._is_closing = False
         self.output_files = {}
 
         self._setup_styles()
         self._build_header()
         self._build_tabs()
         self._build_status_bar()
+
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.bind("<Destroy>", self._on_window_destroy)
 
         # Start periodic UI event dispatcher
         self.after(50, self._poll_queue)
@@ -449,7 +474,7 @@ class DnDTranscribeApp(tk.Tk):
         lbl_app_title.pack(anchor="w")
 
         lbl_app_sub = tk.Label(
-            title_box, text="WhisperX · PyAnnote Diarization · Voice Biometrics · LM Studio Refinement",
+            title_box, text="WhisperX · PyAnnote Diarization · Voice Biometrics · LM Studio & Gemini Refinement",
             font=("Segoe UI", 9), fg=COLORS["text_muted"], bg=COLORS["bg_card"]
         )
         lbl_app_sub.pack(anchor="w")
@@ -469,6 +494,12 @@ class DnDTranscribeApp(tk.Tk):
             fg=COLORS["text_muted"], bg=COLORS["bg_card_inner"], padx=10, pady=4
         )
         self.lbl_llm_badge.pack(side="left", padx=4)
+
+        self.lbl_gemini_badge = tk.Label(
+            self.badge_box, text="Gemini: Checking...", font=("Segoe UI", 8, "bold"),
+            fg=COLORS["text_muted"], bg=COLORS["bg_card_inner"], padx=10, pady=4
+        )
+        self.lbl_gemini_badge.pack(side="left", padx=4)
 
     def _build_tabs(self):
         self.notebook = ttk.Notebook(self)
@@ -520,7 +551,7 @@ class DnDTranscribeApp(tk.Tk):
         paned.pack(fill="both", expand=True, padx=4, pady=4)
 
         top_container = tk.Frame(paned, bg=COLORS["bg_app"])
-        paned.add(top_container, minsize=320)
+        paned.add(top_container, minsize=360)
 
         # 1. AUDIO INPUT CARD
         input_card = tk.LabelFrame(
@@ -612,24 +643,50 @@ class DnDTranscribeApp(tk.Tk):
         row_wbatch.pack(anchor="w", pady=(6, 0))
         tk.Label(row_wbatch, text="WhisperX Batch Size:", font=("Segoe UI", 9), fg=COLORS["text_muted"], bg=COLORS["bg_card"]).pack(side="left", padx=(0, 6))
         self.combo_whisper_batch = ttk.Combobox(row_wbatch, values=["4", "8", "16", "24", "32"], width=6, state="readonly", font=("Segoe UI", 9))
-        self.combo_whisper_batch.set("8")
+        self.combo_whisper_batch.set("16")
         self.combo_whisper_batch.pack(side="left")
 
-        # Column Right: LM Studio Refinement
+        # Optional Min / Max Speakers (prevents VBx over-splitting)
+        row_speakers = tk.Frame(col_left, bg=COLORS["bg_card"])
+        row_speakers.pack(anchor="w", pady=(6, 0))
+        tk.Label(row_speakers, text="Speakers (Min / Max):", font=("Segoe UI", 9), fg=COLORS["text_muted"], bg=COLORS["bg_card"]).pack(side="left", padx=(0, 6))
+        self.entry_min_speakers = tk.Entry(
+            row_speakers, width=5, font=("Segoe UI", 9), bg=COLORS["bg_card_inner"],
+            fg=COLORS["text_main"], insertbackground=COLORS["text_main"],
+            relief="flat", highlightthickness=1, highlightbackground=COLORS["border"]
+        )
+        self.entry_min_speakers.pack(side="left", ipady=2)
+        tk.Label(row_speakers, text="/", font=("Segoe UI", 9), fg=COLORS["text_muted"], bg=COLORS["bg_card"]).pack(side="left", padx=4)
+        self.entry_max_speakers = tk.Entry(
+            row_speakers, width=5, font=("Segoe UI", 9), bg=COLORS["bg_card_inner"],
+            fg=COLORS["text_main"], insertbackground=COLORS["text_main"],
+            relief="flat", highlightthickness=1, highlightbackground=COLORS["border"]
+        )
+        self.entry_max_speakers.pack(side="left", ipady=2)
+        tk.Label(row_speakers, text="(blank = auto)", font=("Segoe UI", 8), fg=COLORS["text_subtle"], bg=COLORS["bg_card"]).pack(side="left", padx=(6, 0))
+
+        # Column Right: AI Transcript Refinement
         col_right = tk.Frame(cfg_cols, bg=COLORS["bg_card"])
         col_right.pack(side="right", fill="both", expand=True, padx=(16, 0))
 
-        lbl_llm_cfg = tk.Label(col_right, text="Local LLM Transcript Refinement:", font=("Segoe UI", 9, "bold"), fg=COLORS["text_main"], bg=COLORS["bg_card"])
+        lbl_llm_cfg = tk.Label(col_right, text="AI Transcript Refinement:", font=("Segoe UI", 9, "bold"), fg=COLORS["text_main"], bg=COLORS["bg_card"])
         lbl_llm_cfg.pack(anchor="w", pady=(0, 4))
 
         self.enable_llm_var = tk.BooleanVar(value=True)
         chk_llm = tk.Checkbutton(
-            col_right, text="Refine D&D homophones & clean dialogue with LM Studio",
+            col_right, text="Refine D&D terms, punctuation & homophones",
             variable=self.enable_llm_var, font=("Segoe UI", 9),
             fg=COLORS["text_main"], bg=COLORS["bg_card"], selectcolor=COLORS["bg_app"],
             activebackground=COLORS["bg_card"], activeforeground=COLORS["text_main"]
         )
         chk_llm.pack(anchor="w")
+
+        row_provider = tk.Frame(col_right, bg=COLORS["bg_card"])
+        row_provider.pack(fill="x", pady=(4, 0))
+        tk.Label(row_provider, text="Provider:", font=("Segoe UI", 9), fg=COLORS["text_muted"], bg=COLORS["bg_card"]).pack(side="left", padx=(0, 6))
+        self.combo_llm_provider = ttk.Combobox(row_provider, values=LLM_PROVIDER_OPTIONS, width=26, state="readonly", font=("Segoe UI", 9))
+        self.combo_llm_provider.set("LM Studio (Local)")
+        self.combo_llm_provider.pack(side="left")
 
         row_api = tk.Frame(col_right, bg=COLORS["bg_card"])
         row_api.pack(fill="x", pady=(4, 0))
@@ -655,6 +712,22 @@ class DnDTranscribeApp(tk.Tk):
         self.combo_llm_batch = ttk.Combobox(row_lbatch, values=["15", "25", "50", "75"], width=6, state="readonly", font=("Segoe UI", 9))
         self.combo_llm_batch.set("25")
         self.combo_llm_batch.pack(side="left")
+
+        # Campaign Glossary Picker
+        row_gloss = tk.Frame(col_right, bg=COLORS["bg_card"])
+        row_gloss.pack(fill="x", pady=(6, 0))
+        tk.Label(row_gloss, text="Glossary:", font=("Segoe UI", 9), fg=COLORS["text_muted"], bg=COLORS["bg_card"]).pack(side="left", padx=(0, 6))
+        self.entry_glossary_path = tk.Entry(
+            row_gloss, font=("Segoe UI", 9), bg=COLORS["bg_card_inner"],
+            fg=COLORS["text_main"], insertbackground=COLORS["text_main"],
+            relief="flat", highlightthickness=1, highlightbackground=COLORS["border"]
+        )
+        self.entry_glossary_path.pack(side="left", fill="x", expand=True, padx=(0, 6), ipady=2)
+        tk.Button(
+            row_gloss, text="📂", font=("Segoe UI", 8), bg=COLORS["bg_hover"],
+            fg=COLORS["text_main"], relief="flat", padx=8, pady=2, cursor="hand2",
+            command=lambda: self._browse_glossary_into_entry(self.entry_glossary_path)
+        ).pack(side="right")
 
         # 3. ACTION & PIPELINE PROGRESS CARD
         action_card = tk.Frame(top_container, bg=COLORS["bg_card"], padx=14, pady=10, highlightthickness=1, highlightbackground=COLORS["border"])
@@ -784,7 +857,7 @@ class DnDTranscribeApp(tk.Tk):
         paned.pack(fill="both", expand=True, padx=10, pady=10)
 
         top_frame = tk.Frame(paned, bg=COLORS["bg_app"])
-        paned.add(top_frame, minsize=260)
+        paned.add(top_frame, minsize=310)
 
         # Tool 1: Standalone Refinement
         refine_card = tk.LabelFrame(
@@ -811,16 +884,56 @@ class DnDTranscribeApp(tk.Tk):
         )
         btn_browse_ref.pack(side="right")
 
+        row_rf_opts = tk.Frame(refine_card, bg=COLORS["bg_card"])
+        row_rf_opts.pack(fill="x", pady=(2, 4))
+
+        tk.Label(row_rf_opts, text="Provider:", font=("Segoe UI", 9), fg=COLORS["text_muted"], bg=COLORS["bg_card"]).pack(side="left", padx=(0, 6))
+        self.combo_refine_provider = ttk.Combobox(row_rf_opts, values=LLM_PROVIDER_OPTIONS, width=26, state="readonly", font=("Segoe UI", 9))
+        self.combo_refine_provider.set("LM Studio (Local)")
+        self.combo_refine_provider.pack(side="left", padx=(0, 14))
+
+        self.refine_dry_run_var = tk.BooleanVar(value=False)
+        chk_dry_run = tk.Checkbutton(
+            row_rf_opts, text="Dry Run (estimate tokens only)",
+            variable=self.refine_dry_run_var, font=("Segoe UI", 9),
+            fg=COLORS["text_main"], bg=COLORS["bg_card"], selectcolor=COLORS["bg_app"],
+            activebackground=COLORS["bg_card"], activeforeground=COLORS["text_main"]
+        )
+        chk_dry_run.pack(side="left")
+
+        row_rf_gloss = tk.Frame(refine_card, bg=COLORS["bg_card"])
+        row_rf_gloss.pack(fill="x", pady=(2, 6))
+
+        tk.Label(row_rf_gloss, text="Campaign Glossary (.md/.txt):", font=("Segoe UI", 9), fg=COLORS["text_muted"], bg=COLORS["bg_card"]).pack(side="left", padx=(0, 6))
+        self.entry_refine_glossary = tk.Entry(
+            row_rf_gloss, font=("Segoe UI", 9), bg=COLORS["bg_card_inner"], fg=COLORS["text_main"],
+            insertbackground=COLORS["text_main"], relief="flat", highlightthickness=1, highlightbackground=COLORS["border"]
+        )
+        self.entry_refine_glossary.pack(side="left", fill="x", expand=True, padx=(0, 8), ipady=2)
+        tk.Button(
+            row_rf_gloss, text="📂 Browse", font=("Segoe UI", 8), bg=COLORS["bg_hover"],
+            fg=COLORS["text_main"], relief="flat", padx=8, pady=2, cursor="hand2",
+            command=lambda: self._browse_glossary_into_entry(self.entry_refine_glossary)
+        ).pack(side="right")
+
         row_rf_act = tk.Frame(refine_card, bg=COLORS["bg_card"])
         row_rf_act.pack(fill="x", pady=(4, 0))
 
         self.btn_run_refine = tk.Button(
-            row_rf_act, text="✨ Run Local LLM Refinement & Diff", font=("Segoe UI", 9, "bold"),
+            row_rf_act, text="✨ Run AI Refinement & Diff", font=("Segoe UI", 9, "bold"),
             bg=COLORS["primary"], fg="#ffffff", activebackground=COLORS["primary_hover"],
             activeforeground="#ffffff", relief="flat", padx=14, pady=6, cursor="hand2",
             command=self._on_run_standalone_refine
         )
         self.btn_run_refine.pack(side="left")
+
+        self.btn_stop_refine = tk.Button(
+            row_rf_act, text="⏹️ Stop", font=("Segoe UI", 9, "bold"),
+            bg=COLORS["danger"], fg="#ffffff", activebackground=COLORS["danger_hover"],
+            activeforeground="#ffffff", relief="flat", padx=12, pady=6, state="disabled",
+            cursor="hand2", command=self._on_stop_standalone_refine
+        )
+        self.btn_stop_refine.pack(side="left", padx=(8, 0))
 
         # Tool 2: Compare Any Two Transcripts
         diff_card = tk.LabelFrame(
@@ -1056,11 +1169,13 @@ class DnDTranscribeApp(tk.Tk):
         self.diag_items = {}
         checks = [
             ("gpu", "NVIDIA CUDA Acceleration:"),
+            ("cudnn", "cuDNN Acceleration:"),
             ("vram", "GPU VRAM Available:"),
             ("torch", "PyTorch Version:"),
             ("whisperx", "WhisperX ASR Engine:"),
             ("ffmpeg", "FFmpeg Binary in PATH:"),
             ("hf_token", "Hugging Face Token (.env):"),
+            ("gemini_key", "Google Gemini API Key (.env):"),
             ("lm_studio", "LM Studio Server Status:"),
             ("sleep_prevent", "Windows Sleep Prevention:")
         ]
@@ -1122,6 +1237,8 @@ class DnDTranscribeApp(tk.Tk):
     # =========================================================================
     def _poll_queue(self):
         """Processes messages from background threads in a thread-safe manner."""
+        if self._is_closing:
+            return
         try:
             while True:
                 msg = self.pipeline_queue.get_nowait()
@@ -1149,6 +1266,22 @@ class DnDTranscribeApp(tk.Tk):
                 elif msg_type == "IDENTIFY_SPEAKER":
                     self._handle_identify_speaker_event(msg)
 
+                elif msg_type == "CONFIRM_PAID":
+                    self._handle_confirm_paid_event(msg)
+
+                elif msg_type == "BADGE_UPDATE":
+                    target = msg.get("target")
+                    text = msg.get("text", "")
+                    fg = msg.get("fg", COLORS["text_muted"])
+                    badge_map = {
+                        "gpu": getattr(self, "lbl_gpu_badge", None),
+                        "llm": getattr(self, "lbl_llm_badge", None),
+                        "gemini": getattr(self, "lbl_gemini_badge", None),
+                    }
+                    badge = badge_map.get(target)
+                    if badge is not None:
+                        badge.config(text=text, fg=fg)
+
                 elif msg_type == "DIAG_UPDATE":
                     key = msg.get("key")
                     val = msg.get("val")
@@ -1161,6 +1294,36 @@ class DnDTranscribeApp(tk.Tk):
             pass
 
         self.after(50, self._poll_queue)
+
+    def _register_pending_event(self, event: threading.Event, container: dict, defaults: dict):
+        with self._pending_sync_lock:
+            self._pending_sync_events.append((event, container, defaults))
+
+    def _unregister_pending_event(self, event: threading.Event):
+        with self._pending_sync_lock:
+            self._pending_sync_events = [item for item in self._pending_sync_events if item[0] is not event]
+
+    def _unblock_pending_events(self):
+        with self._pending_sync_lock:
+            pending = list(self._pending_sync_events)
+            self._pending_sync_events.clear()
+        for event, container, defaults in pending:
+            container.update(defaults)
+            event.set()
+
+    def _on_window_destroy(self, event):
+        if event.widget is self:
+            self._is_closing = True
+            self.cancellation_event.set()
+            self.refine_cancellation_event.set()
+            self._unblock_pending_events()
+
+    def _on_close(self):
+        self._is_closing = True
+        self.cancellation_event.set()
+        self.refine_cancellation_event.set()
+        self._unblock_pending_events()
+        self.destroy()
 
     def _append_console(self, text: str, level: str = "INFO"):
         self.console_text.insert("end", text + "\n", level)
@@ -1195,11 +1358,101 @@ class DnDTranscribeApp(tk.Tk):
     # =========================================================================
     # PIPELINE EXECUTION WRAPPERS (BACKGROUND THREADS)
     # =========================================================================
+    def _confirm_paid_gemini(self) -> bool:
+        return messagebox.askyesno(
+            "Confirm Paid Gemini API",
+            "Google Gemini refinement uses your GEMINI_API_KEY and may incur API charges.\n\nProceed with Gemini refinement?",
+            parent=self,
+        )
+
+    def _make_confirm_paid_cb(self):
+        def _confirm_cb(model, num_lines, total_batches, est_tokens) -> bool:
+            if self._is_closing:
+                return False
+            resp_event = threading.Event()
+            container = {"allowed": False}
+            prompt_msg = (
+                f"LM Studio is unavailable, so Auto mode wants to fall back to PAID Google Gemini API.\n\n"
+                f"Model: {model}\n"
+                f"Transcript lines: {num_lines:,}\n"
+                f"Estimated batches: {total_batches}\n"
+                f"Estimated prompt tokens: ~{est_tokens:,}\n\n"
+                f"Proceed with paid Gemini API call?"
+            )
+            self._register_pending_event(resp_event, container, {"allowed": False})
+            try:
+                self.pipeline_queue.put({
+                    "type": "CONFIRM_PAID",
+                    "title": "Confirm Paid Gemini API",
+                    "prompt": prompt_msg,
+                    "event": resp_event,
+                    "container": container,
+                })
+                resp_event.wait()
+            finally:
+                self._unregister_pending_event(resp_event)
+            return bool(container["allowed"])
+        return _confirm_cb
+
+    def _handle_confirm_paid_event(self, msg):
+        try:
+            if self._is_closing or not self.winfo_exists():
+                msg["container"]["allowed"] = False
+                return
+            allowed = messagebox.askyesno(
+                msg.get("title", "Confirm Paid Gemini API"),
+                msg.get("prompt", "Proceed with paid Google Gemini API call?"),
+                parent=self,
+            )
+            msg["container"]["allowed"] = bool(allowed)
+        except Exception:
+            msg["container"]["allowed"] = False
+        finally:
+            self._unregister_pending_event(msg["event"])
+            msg["event"].set()
+
+    def _parse_speaker_bound(self, raw_value: str, label: str):
+        val = raw_value.strip()
+        if not val:
+            return None, True
+        try:
+            parsed = int(val)
+            if parsed < 1:
+                raise ValueError("must be >= 1")
+            return parsed, True
+        except ValueError:
+            messagebox.showwarning("Invalid Speaker Count", f"{label} must be a positive integer (or leave blank for auto-detect).")
+            return None, False
+
     def _on_start_transcription(self):
         audio_path = self.entry_audio_path.get().strip('"\' ')
         if not audio_path or not os.path.exists(audio_path):
             messagebox.showwarning("File Required", "Please select a valid audio recording file to transcribe.")
             return
+
+        min_speakers, ok_min = self._parse_speaker_bound(self.entry_min_speakers.get(), "Min speakers")
+        if not ok_min:
+            return
+        max_speakers, ok_max = self._parse_speaker_bound(self.entry_max_speakers.get(), "Max speakers")
+        if not ok_max:
+            return
+        if min_speakers is not None and max_speakers is not None and min_speakers > max_speakers:
+            messagebox.showwarning("Invalid Speaker Range", "Min speakers cannot be greater than Max speakers.")
+            return
+
+        skip_llm = not self.enable_llm_var.get()
+        provider = LLM_PROVIDER_MAP.get(self.combo_llm_provider.get(), "lmstudio")
+        glossary_path = self.entry_glossary_path.get().strip('"\' ') or None
+
+        allow_paid_api = False
+        confirm_paid_cb = None
+        if not skip_llm:
+            if provider == "gemini":
+                if not self._confirm_paid_gemini():
+                    return
+                allow_paid_api = True
+            elif provider == "auto":
+                confirm_paid_cb = self._make_confirm_paid_cb()
 
         self.is_running = True
         self.btn_start.config(state="disabled")
@@ -1210,12 +1463,11 @@ class DnDTranscribeApp(tk.Tk):
 
         diarize_dev = self.diarize_device_var.get()
         normalize = self.normalize_audio_var.get()
-        skip_llm = not self.enable_llm_var.get()
         llm_url = self.entry_llm_url.get().strip()
         try:
             whisper_b = int(self.combo_whisper_batch.get())
         except Exception:
-            whisper_b = 8
+            whisper_b = 16
         try:
             llm_b = int(self.combo_llm_batch.get())
         except Exception:
@@ -1251,21 +1503,27 @@ class DnDTranscribeApp(tk.Tk):
             self.pipeline_queue.put({"type": "PROGRESS", "phase": phase, "percent": percent, "desc": msg})
 
         def _speaker_identify_cb(spk_tag, audio_clip_path, best_match, best_score, library_names, duration):
+            if self._is_closing:
+                return ""
             # Sync with main UI thread
             resp_event = threading.Event()
             res_container = {"name": ""}
-            self.pipeline_queue.put({
-                "type": "IDENTIFY_SPEAKER",
-                "spk_tag": spk_tag,
-                "clip_path": audio_clip_path,
-                "best_match": best_match,
-                "best_score": best_score,
-                "library_speakers": library_names,
-                "duration": duration,
-                "event": resp_event,
-                "container": res_container
-            })
-            resp_event.wait()
+            self._register_pending_event(resp_event, res_container, {"name": ""})
+            try:
+                self.pipeline_queue.put({
+                    "type": "IDENTIFY_SPEAKER",
+                    "spk_tag": spk_tag,
+                    "clip_path": audio_clip_path,
+                    "best_match": best_match,
+                    "best_score": best_score,
+                    "library_speakers": library_names,
+                    "duration": duration,
+                    "event": resp_event,
+                    "container": res_container
+                })
+                resp_event.wait()
+            finally:
+                self._unregister_pending_event(resp_event)
             return res_container["name"]
 
         def _worker():
@@ -1280,7 +1538,14 @@ class DnDTranscribeApp(tk.Tk):
                     api_url=llm_url,
                     progress_cb=_prog_cb,
                     log_cb=_log_cb,
-                    speaker_identify_cb=_speaker_identify_cb
+                    speaker_identify_cb=_speaker_identify_cb,
+                    cancellation_token=self.cancellation_event,
+                    provider=provider,
+                    glossary_path=glossary_path,
+                    allow_paid_api=allow_paid_api,
+                    min_speakers=min_speakers,
+                    max_speakers=max_speakers,
+                    confirm_paid_cb=confirm_paid_cb,
                 )
                 self.pipeline_queue.put({"type": "COMPLETE", "results": results or {}})
             except Exception as e:
@@ -1305,40 +1570,142 @@ class DnDTranscribeApp(tk.Tk):
             self.btn_stop.config(state="disabled")
 
     def _handle_identify_speaker_event(self, msg):
-        modal = SpeakerIdentifyModal(
-            parent=self,
-            spk_tag=msg["spk_tag"],
-            clip_path=msg["clip_path"],
-            best_match=msg["best_match"],
-            best_score=msg["best_score"],
-            library_speakers=msg["library_speakers"],
-            duration=msg["duration"]
-        )
-        self.wait_window(modal)
-        msg["container"]["name"] = modal.result
-        msg["event"].set()
+        try:
+            if self._is_closing or not self.winfo_exists():
+                msg["container"]["name"] = ""
+                return
+            modal = SpeakerIdentifyModal(
+                parent=self,
+                spk_tag=msg["spk_tag"],
+                clip_path=msg["clip_path"],
+                best_match=msg["best_match"],
+                best_score=msg["best_score"],
+                library_speakers=msg["library_speakers"],
+                duration=msg["duration"]
+            )
+            self.wait_window(modal)
+            msg["container"]["name"] = "" if self._is_closing else modal.result
+        except Exception:
+            msg["container"]["name"] = ""
+        finally:
+            self._unregister_pending_event(msg["event"])
+            msg["event"].set()
 
     def _on_pipeline_completed(self, results: dict):
         self.is_running = False
         self.btn_start.config(state="normal")
         self.btn_stop.config(state="disabled")
+
+        stats = results.get("stats") or {}
+        if results.get("cancelled") or stats.get("cancelled"):
+            self._append_console("\n[System] Transcription cancelled by user.", "WARNING")
+            self.lbl_status.config(text="Transcription cancelled by user.")
+            messagebox.showinfo("Transcription Cancelled", "Transcription was cancelled by user.")
+            return
+
         self._highlight_stage("Done")
         self.progress_bar["value"] = 100
         self.lbl_progress_pct.config(text="100%")
-        self.lbl_status.config(text="Transcription finished successfully!")
 
         self.output_files = results
         self.output_banner.pack(fill="x", pady=(0, 8), after=self.stage_box.master.master)
 
-        if results.get("refined_path"):
-            self.btn_open_refined.config(state="normal")
-            self.btn_open_diff.config(state="normal")
-        else:
-            self.btn_open_refined.config(state="disabled")
-            self.btn_open_diff.config(state="disabled")
+        has_refined = bool(results.get("refined_path"))
+        self.btn_open_refined.config(state="normal" if has_refined else "disabled")
+        self.btn_open_diff.config(state="normal" if (has_refined and results.get("diff_path")) else "disabled")
 
-        self._refresh_voice_library()
-        messagebox.showinfo("Transcription Complete", "Session transcription and analysis completed successfully!")
+        is_dry_run = bool(results.get("dry_run") or stats.get("dry_run"))
+        is_partial = bool(results.get("partial") or stats.get("partial"))
+        abort_reason = results.get("abort_reason") or stats.get("abort_reason")
+        skipped_reason = results.get("skipped_reason") or stats.get("skipped_reason")
+        failed_batches = stats.get("failed", 0) or 0
+        completed_batches = stats.get("completed", 0) or 0
+        total_batches = stats.get("total", 0) or 0
+        all_failed = (skipped_reason == "all_batches_failed") or (failed_batches > 0 and completed_batches == 0)
+        enable_llm_var = self.__dict__.get("enable_llm_var")
+        llm_requested = bool(enable_llm_var.get()) if enable_llm_var is not None else False
+        raw_path = results.get("raw_path") or "(none)"
+
+        if is_dry_run:
+            self.lbl_status.config(text="Transcription finished (AI refinement dry run).")
+            self._append_console("\n[System] Raw transcript saved. AI refinement ran in dry-run mode (no API calls).", "WARNING")
+            summary = (
+                "Raw session transcription completed successfully!\n\n"
+                "AI refinement ran in dry-run mode (no API calls made)."
+            )
+            self._refresh_voice_library()
+            messagebox.showinfo("Transcription Complete", summary)
+        elif is_partial:
+            reason_text = abort_reason or "error"
+            self.lbl_status.config(text=f"Transcription complete (partial AI refinement saved; aborted: {reason_text}).")
+            self._append_console(
+                f"\n[System] Raw transcript saved. Partial AI refinement saved ({completed_batches}/{total_batches} batches, aborted: {reason_text}); existing complete refined files preserved.",
+                "WARNING",
+            )
+            summary = (
+                "Raw session transcription completed, but AI refinement aborted mid-run.\n\n"
+                f"Raw Transcript:\n{raw_path}\n\n"
+                f"Partial Refined Transcript:\n{results.get('refined_path') or '(none)'}\n\n"
+                f"Completed Batches: {completed_batches} / {total_batches}\n"
+                f"Abort Reason: {reason_text}\n\n"
+                "Any existing complete refined file was preserved."
+            )
+            self._refresh_voice_library()
+            messagebox.showwarning("Transcription Complete (Partial Refinement)", summary)
+        elif all_failed:
+            reason_text = skipped_reason or "all_batches_failed"
+            self.lbl_status.config(text=f"Transcription complete (AI refinement failed: {reason_text}).")
+            self._append_console(
+                f"\n[System] Raw transcript saved. AI refinement failed on all batches ({reason_text}).",
+                "WARNING",
+            )
+            summary = (
+                "Raw session transcription completed, but AI refinement failed on all batches.\n\n"
+                f"Raw Transcript:\n{raw_path}\n\n"
+                f"Reason: {reason_text}\n"
+                f"Batches: {completed_batches} completed / {failed_batches} failed\n\n"
+                "No refined file was overwritten."
+            )
+            self._refresh_voice_library()
+            messagebox.showwarning("Transcription Complete (Refinement Failed)", summary)
+        elif skipped_reason:
+            self.lbl_status.config(text=f"Transcription finished (AI refinement skipped: {skipped_reason}).")
+            self._append_console(f"\n[System] Raw transcript saved. AI refinement skipped ({skipped_reason}).", "WARNING")
+            summary = (
+                "Raw session transcription completed successfully!\n\n"
+                f"AI refinement was skipped ({skipped_reason})."
+            )
+            self._refresh_voice_library()
+            messagebox.showinfo("Transcription Complete", summary)
+        elif llm_requested and not has_refined:
+            self.lbl_status.config(text="Transcription complete (AI refinement produced no output).")
+            self._append_console("\n[System] Raw transcript saved, but AI refinement produced no refined output.", "WARNING")
+            summary = (
+                "Raw session transcription completed, but AI refinement produced no output.\n\n"
+                f"Raw Transcript:\n{raw_path}\n\n"
+                "No refined file was overwritten."
+            )
+            self._refresh_voice_library()
+            messagebox.showwarning("Transcription Complete (No Refinement)", summary)
+        elif failed_batches > 0:
+            self.lbl_status.config(text=f"Transcription complete ({failed_batches} batch(es) kept raw).")
+            self._append_console(
+                f"\n[System] AI refinement finished with {failed_batches} batch(es) kept raw.",
+                "WARNING",
+            )
+            summary = (
+                "Session transcription and AI refinement completed with warnings.\n\n"
+                f"Raw Transcript:\n{raw_path}\n\n"
+                f"Refined Transcript:\n{results.get('refined_path')}\n\n"
+                f"Warning: {failed_batches} batch(es) kept raw (could not be refined)."
+            )
+            self._refresh_voice_library()
+            messagebox.showwarning("Transcription Complete (Some Batches Kept Raw)", summary)
+        else:
+            self.lbl_status.config(text="Transcription finished successfully!")
+            summary = "Session transcription and analysis completed successfully!"
+            self._refresh_voice_library()
+            messagebox.showinfo("Transcription Complete", summary)
 
     def _on_pipeline_error(self, err_msg: str):
         self.is_running = False
@@ -1372,11 +1739,35 @@ class DnDTranscribeApp(tk.Tk):
             entry_widget.delete(0, "end")
             entry_widget.insert(0, path)
 
+    def _browse_glossary_into_entry(self, entry_widget):
+        path = filedialog.askopenfilename(
+            title="Select Campaign Glossary",
+            initialdir=_script_dir,
+            filetypes=[("Glossary Files", "*.md;*.txt"), ("Markdown Files", "*.md"), ("Text Files", "*.txt"), ("All Files", "*.*")]
+        )
+        if path:
+            entry_widget.delete(0, "end")
+            entry_widget.insert(0, path)
+
     def _on_run_standalone_refine(self):
         md_path = self.entry_refine_md.get().strip('"\' ')
         if not md_path or not os.path.exists(md_path):
             messagebox.showwarning("File Required", "Please select a valid raw markdown transcript file.")
             return
+
+        provider = LLM_PROVIDER_MAP.get(self.combo_refine_provider.get(), "lmstudio")
+        dry_run = bool(self.refine_dry_run_var.get())
+        glossary_path = self.entry_refine_glossary.get().strip('"\' ') or None
+
+        allow_paid_api = False
+        confirm_paid_cb = None
+        if not dry_run:
+            if provider == "gemini":
+                if not self._confirm_paid_gemini():
+                    return
+                allow_paid_api = True
+            elif provider == "auto":
+                confirm_paid_cb = self._make_confirm_paid_cb()
 
         api_url = self.entry_llm_url.get().strip()
         try:
@@ -1384,8 +1775,10 @@ class DnDTranscribeApp(tk.Tk):
         except Exception:
             batch_size = 25
 
-        self.btn_run_refine.config(state="disabled", text="✨ Refining...")
-        self.lbl_status.config(text="Running standalone AI refinement...")
+        self.refine_cancellation_event.clear()
+        self.btn_run_refine.config(state="disabled", text="✨ Refining..." if not dry_run else "🔍 Estimating...")
+        self.btn_stop_refine.config(state="normal")
+        self.lbl_status.config(text="Running dry-run token estimate..." if dry_run else "Running standalone AI refinement...")
 
         def _worker():
             try:
@@ -1394,23 +1787,139 @@ class DnDTranscribeApp(tk.Tk):
                     api_url=api_url,
                     batch_size=batch_size,
                     progress_cb=lambda ph, pct, msg: self.pipeline_queue.put({"type": "PROGRESS", "phase": ph, "percent": pct, "desc": msg}),
-                    log_cb=lambda line: self.pipeline_queue.put({"type": "LOG", "text": line, "level": "INFO"})
+                    log_cb=lambda line: self.pipeline_queue.put({"type": "LOG", "text": line, "level": "INFO"}),
+                    provider=provider,
+                    glossary_path=glossary_path,
+                    allow_paid_api=allow_paid_api,
+                    dry_run=dry_run,
+                    cancellation_token=self.refine_cancellation_event,
+                    confirm_paid_cb=confirm_paid_cb,
                 )
-                self.after(0, lambda: self._on_refine_completed(res))
+                if not self._is_closing:
+                    self.after(0, lambda r=res: self._on_refine_completed(r))
             except Exception as e:
-                self.after(0, lambda: messagebox.showerror("Refinement Error", str(e)))
+                err_msg = str(e)
+                if not self._is_closing:
+                    self.after(0, lambda m=err_msg: messagebox.showerror("Refinement Error", m))
+                    self.after(0, lambda: self.lbl_status.config(text="Refinement encountered an error."))
             finally:
-                self.after(0, lambda: self.btn_run_refine.config(state="normal", text="✨ Run Local LLM Refinement & Diff"))
+                if not self._is_closing:
+                    self.after(0, lambda: self.btn_run_refine.config(state="normal", text="✨ Run AI Refinement & Diff"))
+                    self.after(0, lambda: self.btn_stop_refine.config(state="disabled"))
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _on_stop_standalone_refine(self):
+        self.refine_cancellation_event.set()
+        self._append_console("\n[System] Standalone refinement cancellation requested by user.", "WARNING")
+        self.lbl_status.config(text="Cancelling standalone AI refinement...")
+        self.btn_stop_refine.config(state="disabled")
+
     def _on_refine_completed(self, res):
         if not res:
+            self.lbl_status.config(text="Refinement finished with no output.")
             return
+
+        stats = res.get("stats") or {}
+        provider = res.get("provider") or stats.get("provider", "LLM")
+        est_tokens = stats.get("estimated_prompt_tokens") or 0
+        batches = stats.get("total") or 0
+        glossary = "Loaded" if stats.get("glossary_loaded") else "None"
+
+        if res.get("cancelled") or stats.get("cancelled"):
+            self.lbl_status.config(text="AI refinement cancelled.")
+            messagebox.showinfo("Refinement Cancelled", "AI refinement was cancelled by user.", parent=self)
+            return
+
+        if res.get("dry_run") or stats.get("dry_run"):
+            self.lbl_status.config(text="Dry run complete (no files written, no API calls).")
+            summary_text = "\n".join([
+                f"Provider: {provider}",
+                f"Batches: {batches}",
+                f"Estimated Prompt Tokens: ~{est_tokens:,}",
+                f"Glossary: {glossary}",
+            ])
+            messagebox.showinfo(
+                "Dry Run Complete",
+                f"Dry run complete (no files written, no API calls):\n\n{summary_text}",
+                parent=self,
+            )
+            return
+
+        is_partial = bool(res.get("partial") or stats.get("partial"))
+        abort_reason = res.get("abort_reason") or stats.get("abort_reason")
+        if is_partial:
+            diff_res = res.get("diff_results")
+            if diff_res:
+                self._populate_diff_tree(diff_res)
+            self.active_diff_path = res.get("diff_path")
+            completed = stats.get("completed", 0)
+            reason_text = abort_reason or "error"
+            self.lbl_status.config(text=f"Partial AI refinement saved (aborted: {reason_text}).")
+            partial_msg = (
+                f"AI refinement aborted mid-run ({reason_text}), so a partial transcript was saved.\n\n"
+                f"Provider: {provider}\n"
+                f"Completed Batches: {completed} / {batches}\n"
+                f"Abort Reason: {reason_text}\n"
+                f"Partial Output:\n{res.get('refined_path')}\n\n"
+            )
+            if res.get("diff_path"):
+                partial_msg += f"Partial Diff Report:\n{res.get('diff_path')}\n\n"
+            partial_msg += "Any existing complete refined file was preserved."
+            messagebox.showwarning(
+                "Partial Refinement Saved",
+                partial_msg,
+                parent=self,
+            )
+            return
+
+        skipped_reason = res.get("skipped_reason") or stats.get("skipped_reason")
+        failed_batches = stats.get("failed", 0) or 0
+        completed_batches = stats.get("completed", 0) or 0
+        all_failed = (skipped_reason == "all_batches_failed") or (failed_batches > 0 and completed_batches == 0)
+        if skipped_reason or all_failed or not res.get("refined_path"):
+            reason = skipped_reason or ("all_batches_failed" if all_failed else "no batches completed")
+            self.lbl_status.config(text=f"AI refinement skipped ({reason}).")
+            reason_notes = {
+                "paid_api_guard": "Paid API calls are disabled unless explicitly allowed.",
+                "lmstudio_unavailable": "LM Studio local server was unavailable.",
+                "missing_api_key": "GEMINI_API_KEY is not configured.",
+                "user_declined": "You declined the paid Gemini API fallback.",
+                "all_batches_failed": "All refinement batches failed before any completed.",
+            }
+            detail = reason_notes.get(reason, "Refinement did not complete.")
+            messagebox.showwarning(
+                "AI Refinement Skipped",
+                f"AI refinement was skipped ({reason}).\n\n"
+                f"{detail}\n"
+                f"Provider: {provider}\n"
+                f"Batches: {batches}\n"
+                f"Estimated Prompt Tokens: ~{est_tokens:,}\n"
+                f"Glossary: {glossary}\n\n"
+                f"No files were overwritten.",
+                parent=self,
+            )
+            return
+
         diff_res = res.get("diff_results", {})
         self._populate_diff_tree(diff_res)
         self.active_diff_path = res.get("diff_path")
-        messagebox.showinfo("Refinement Complete", f"Refined transcript saved:\n{res.get('refined_path')}\n\nDiff Report generated:\n{res.get('diff_path')}")
+        if failed_batches > 0:
+            self.lbl_status.config(text=f"AI refinement complete ({failed_batches} batch(es) kept raw).")
+            messagebox.showwarning(
+                "Refinement Complete (With Warnings)",
+                f"Refined transcript saved:\n{res.get('refined_path')}\n\n"
+                f"Diff Report generated:\n{res.get('diff_path')}\n\n"
+                f"Warning: {failed_batches} batch(es) kept raw (could not be refined).",
+                parent=self,
+            )
+        else:
+            self.lbl_status.config(text="AI refinement complete.")
+            messagebox.showinfo(
+                "Refinement Complete",
+                f"Refined transcript saved:\n{res.get('refined_path')}\n\nDiff Report generated:\n{res.get('diff_path')}",
+                parent=self,
+            )
 
     def _on_run_diff_tool(self):
         raw_p = self.entry_diff_raw.get().strip('"\' ')
@@ -1552,13 +2061,15 @@ class DnDTranscribeApp(tk.Tk):
         def _worker():
             try:
                 def _log(line):
-                    self.after(0, lambda: self.txt_train_log.insert("end", line + "\n"))
+                    text = line
+                    self.after(0, lambda t=text: self.txt_train_log.insert("end", t + "\n"))
                     self.after(0, lambda: self.txt_train_log.see("end"))
 
                 res = get_backend().train_voices(md_path, audio_path, log_cb=_log)
-                self.after(0, lambda: self._on_training_complete(res))
+                self.after(0, lambda r=res: self._on_training_complete(r))
             except Exception as e:
-                self.after(0, lambda: messagebox.showerror("Harvesting Error", str(e)))
+                err_msg = str(e)
+                self.after(0, lambda m=err_msg: messagebox.showerror("Harvesting Error", m))
             finally:
                 self.after(0, lambda: self.btn_run_training.config(state="normal", text="🎯 Harvest & Refine Voice Profiles"))
 
@@ -1578,27 +2089,45 @@ class DnDTranscribeApp(tk.Tk):
     # TAB 4 ACTIONS: DIAGNOSTICS & SYSTEM CHECKS
     # =========================================================================
     def _async_run_diagnostics(self):
+        # Read UI widgets on the main thread before spawning worker threads
+        api_url = self.entry_llm_url.get().strip() if hasattr(self, "entry_llm_url") else os.getenv("LLM_API_URL", "http://localhost:1234/v1")
+
         def _worker():
-            # 1. GPU & CUDA
+            # 1. GPU, CUDA & cuDNN
             try:
                 import torch
                 cuda_avail = torch.cuda.is_available()
                 if cuda_avail:
                     dev_name = torch.cuda.get_device_name(0)
                     self.pipeline_queue.put({"type": "DIAG_UPDATE", "key": "gpu", "val": f"✅ {dev_name}", "color": COLORS["success"]})
-                    self.lbl_gpu_badge.config(text=f"GPU: {dev_name}", fg=COLORS["success"])
+                    self.pipeline_queue.put({"type": "BADGE_UPDATE", "target": "gpu", "text": f"GPU: {dev_name}", "fg": COLORS["success"]})
 
                     # VRAM
                     total_vram = torch.cuda.get_device_properties(0).total_memory / (1024**3)
                     self.pipeline_queue.put({"type": "DIAG_UPDATE", "key": "vram", "val": f"{total_vram:.1f} GB Total VRAM", "color": COLORS["text_main"]})
                 else:
                     self.pipeline_queue.put({"type": "DIAG_UPDATE", "key": "gpu", "val": "❌ CUDA Unavailable (Running on CPU)", "color": COLORS["danger"]})
-                    self.lbl_gpu_badge.config(text="GPU: CPU Fallback", fg=COLORS["danger"])
+                    self.pipeline_queue.put({"type": "BADGE_UPDATE", "target": "gpu", "text": "GPU: CPU Fallback", "fg": COLORS["danger"]})
                     self.pipeline_queue.put({"type": "DIAG_UPDATE", "key": "vram", "val": "N/A", "color": COLORS["text_muted"]})
 
                 self.pipeline_queue.put({"type": "DIAG_UPDATE", "key": "torch", "val": f"v{torch.__version__}", "color": COLORS["text_main"]})
+
+                # cuDNN availability & version
+                try:
+                    cudnn_avail = bool(torch.backends.cudnn.is_available())
+                    cudnn_ver = torch.backends.cudnn.version() if cudnn_avail else None
+                    if cudnn_avail and cudnn_ver is not None:
+                        self.pipeline_queue.put({"type": "DIAG_UPDATE", "key": "cudnn", "val": f"✅ v{cudnn_ver} (Available)", "color": COLORS["success"]})
+                    elif cudnn_avail:
+                        self.pipeline_queue.put({"type": "DIAG_UPDATE", "key": "cudnn", "val": "✅ Available", "color": COLORS["success"]})
+                    else:
+                        self.pipeline_queue.put({"type": "DIAG_UPDATE", "key": "cudnn", "val": "⚠️ Unavailable", "color": COLORS["warning"]})
+                except Exception as cudnn_err:
+                    self.pipeline_queue.put({"type": "DIAG_UPDATE", "key": "cudnn", "val": f"⚠️ Error ({cudnn_err})", "color": COLORS["warning"]})
             except Exception as e:
                 self.pipeline_queue.put({"type": "DIAG_UPDATE", "key": "gpu", "val": f"Error: {e}", "color": COLORS["danger"]})
+                self.pipeline_queue.put({"type": "BADGE_UPDATE", "target": "gpu", "text": "GPU: Error", "fg": COLORS["danger"]})
+                self.pipeline_queue.put({"type": "DIAG_UPDATE", "key": "cudnn", "val": "N/A", "color": COLORS["text_muted"]})
 
             # 2. WhisperX
             try:
@@ -1623,16 +2152,29 @@ class DnDTranscribeApp(tk.Tk):
             else:
                 self.pipeline_queue.put({"type": "DIAG_UPDATE", "key": "hf_token", "val": "❌ Missing in .env", "color": COLORS["danger"]})
 
-            # 5. LM Studio Server Check
-            self._test_lm_studio_connection(silent=True)
+            # 5. Google Gemini API Key (never display raw key)
+            gemini_key = os.getenv("GEMINI_API_KEY")
+            if gemini_key and gemini_key.startswith("AIza"):
+                self.pipeline_queue.put({"type": "DIAG_UPDATE", "key": "gemini_key", "val": "✅ Configured (AIza...)", "color": COLORS["success"]})
+                self.pipeline_queue.put({"type": "BADGE_UPDATE", "target": "gemini", "text": "Gemini: Key Ready", "fg": COLORS["success"]})
+            elif gemini_key:
+                self.pipeline_queue.put({"type": "DIAG_UPDATE", "key": "gemini_key", "val": "✅ Configured", "color": COLORS["success"]})
+                self.pipeline_queue.put({"type": "BADGE_UPDATE", "target": "gemini", "text": "Gemini: Key Ready", "fg": COLORS["success"]})
+            else:
+                self.pipeline_queue.put({"type": "DIAG_UPDATE", "key": "gemini_key", "val": "⚪ Not configured (Optional)", "color": COLORS["text_muted"]})
+                self.pipeline_queue.put({"type": "BADGE_UPDATE", "target": "gemini", "text": "Gemini: No Key", "fg": COLORS["text_muted"]})
 
-            # 6. Windows Sleep Preventer
+            # 6. LM Studio Server Check (pass captured api_url to stay thread-safe)
+            self._test_lm_studio_connection(silent=True, api_url=api_url)
+
+            # 7. Windows Sleep Preventer
             self.pipeline_queue.put({"type": "DIAG_UPDATE", "key": "sleep_prevent", "val": "✅ Enabled during transcription", "color": COLORS["success"]})
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _test_lm_studio_connection(self, silent: bool = False):
-        api_url = self.entry_llm_url.get().strip() if hasattr(self, "entry_llm_url") else os.getenv("LLM_API_URL", "http://localhost:1234/v1")
+    def _test_lm_studio_connection(self, silent: bool = False, api_url: str = None):
+        if api_url is None:
+            api_url = self.entry_llm_url.get().strip() if hasattr(self, "entry_llm_url") else os.getenv("LLM_API_URL", "http://localhost:1234/v1")
         endpoint = f"{api_url.rstrip('/')}/models"
 
         def _test():
@@ -1646,25 +2188,25 @@ class DnDTranscribeApp(tk.Tk):
                             model_id = models[0].get("id", "Unknown Model")
                             val = f"✅ Online (Model: {model_id})"
                             self.pipeline_queue.put({"type": "DIAG_UPDATE", "key": "lm_studio", "val": val, "color": COLORS["success"]})
-                            self.lbl_llm_badge.config(text=f"LM Studio: {model_id[:16]}...", fg=COLORS["success"])
+                            self.pipeline_queue.put({"type": "BADGE_UPDATE", "target": "llm", "text": f"LM Studio: {model_id[:16]}...", "fg": COLORS["success"]})
                             if not silent:
-                                messagebox.showinfo("LM Studio Online", f"Connected successfully to LM Studio!\n\nLoaded Model:\n{model_id}")
+                                self.after(0, lambda mid=model_id: messagebox.showinfo("LM Studio Online", f"Connected successfully to LM Studio!\n\nLoaded Model:\n{mid}"))
                         else:
                             val = "⚠️ Online, but NO MODEL IS LOADED"
                             self.pipeline_queue.put({"type": "DIAG_UPDATE", "key": "lm_studio", "val": val, "color": COLORS["warning"]})
-                            self.lbl_llm_badge.config(text="LM Studio: No Model", fg=COLORS["warning"])
+                            self.pipeline_queue.put({"type": "BADGE_UPDATE", "target": "llm", "text": "LM Studio: No Model", "fg": COLORS["warning"]})
                             if not silent:
-                                messagebox.showwarning("No Model Loaded", "LM Studio server is running, but no model is currently loaded in memory.")
+                                self.after(0, lambda: messagebox.showwarning("No Model Loaded", "LM Studio server is running, but no model is currently loaded in memory."))
                     else:
                         val = f"❌ Server returned status {resp.status}"
                         self.pipeline_queue.put({"type": "DIAG_UPDATE", "key": "lm_studio", "val": val, "color": COLORS["danger"]})
-                        self.lbl_llm_badge.config(text="LM Studio: Error", fg=COLORS["danger"])
-            except Exception as e:
+                        self.pipeline_queue.put({"type": "BADGE_UPDATE", "target": "llm", "text": "LM Studio: Error", "fg": COLORS["danger"]})
+            except Exception:
                 val = f"❌ Offline ({api_url})"
                 self.pipeline_queue.put({"type": "DIAG_UPDATE", "key": "lm_studio", "val": val, "color": COLORS["danger"]})
-                self.lbl_llm_badge.config(text="LM Studio: Offline", fg=COLORS["text_muted"])
+                self.pipeline_queue.put({"type": "BADGE_UPDATE", "target": "llm", "text": "LM Studio: Offline", "fg": COLORS["text_muted"]})
                 if not silent:
-                    messagebox.showerror("Connection Failed", f"Could not reach LM Studio at {api_url}.\nPlease ensure Local Server is started in LM Studio.")
+                    self.after(0, lambda u=api_url: messagebox.showerror("Connection Failed", f"Could not reach LM Studio at {u}.\nPlease ensure Local Server is started in LM Studio."))
 
         threading.Thread(target=_test, daemon=True).start()
 
