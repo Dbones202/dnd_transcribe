@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.2] - 2026-12-28
+
+### Fixed
+- **Alignment progress counter overflow & log flood (`dnd_transcribe.py` `TqdmList`):**
+  - `whisperx.align()` iterates the segment list twice (fast text preprocessing pass, then GPU forced-alignment pass). `TqdmList.__iter__()` now resets its per-iteration counter on each pass (labeling subsequent passes `(pass 2)`) so progress stays within `0%–100%` (`1/N` to `N/N`) instead of overflowing past `N/N` (e.g., `888/652`), throttles `report_progress` to integer-percent changes to avoid emitting 1,300+ redundant IPC log lines on long sessions, and closes its `tqdm` bar inside `try...finally`.
+
+### Testing
+- Expanded offline `pytest` suite to **154 passed, 0 failed**, adding `test_v152_tqdm_list_resets_across_alignment_passes_and_throttles`.
+
 ## [1.5.1] - 2026-12-28
 
 ### Fixed

@@ -481,21 +481,49 @@ class TqdmList(list):
     """
     A list wrapper that updates a tqdm progress bar when iterated.
     Used to show progress during the alignment phase.
+
+    WhisperX's align() iterates the segment list twice (fast text preprocessing
+    pass, then GPU forced-alignment pass). Resetting the per-iteration counter
+    on every __iter__() prevents N+k/N overflow (e.g., 888/652), and
+    integer-percent throttling avoids flooding IPC logs on long sessions.
     """
-    def __init__(self, iterable, desc, unit="seg"):
+    def __init__(self, iterable, desc, unit="seg", phase="Alignment"):
         super().__init__(iterable)
-        self._tqdm = tqdm(total=len(self), desc=desc, unit=unit)
+        self._desc = desc
+        self._unit = unit
+        self._phase = phase
         self._count = 0
         self._total = len(self)
+        self._pass = 0
+        self._tqdm = None
 
     def __iter__(self):
-        for item in super().__iter__():
-            yield item
-            self._tqdm.update(1)
-            self._count += 1
-            if self._total > 0:
-                report_progress("Alignment", (self._count / self._total) * 100.0, f"Aligning segment {self._count}/{self._total}")
-        self._tqdm.close()
+        self._pass += 1
+        self._count = 0
+        total = len(self)
+        self._total = total
+        bar_desc = self._desc if self._pass == 1 else f"{self._desc} (pass {self._pass})"
+        bar = tqdm(total=total, desc=bar_desc, unit=self._unit)
+        self._tqdm = bar
+        last_pct = -1
+        try:
+            for item in super().__iter__():
+                yield item
+                self._count += 1
+                bar.update(1)
+                if total > 0:
+                    pct = (self._count / total) * 100.0
+                    pct_int = int(pct)
+                    if pct_int != last_pct or self._count == total:
+                        last_pct = pct_int
+                        suffix = "" if self._pass == 1 else f" (pass {self._pass})"
+                        report_progress(
+                            self._phase,
+                            pct,
+                            f"Aligning segment {self._count}/{total}{suffix}",
+                        )
+        finally:
+            bar.close()
 
 def custom_transcribe(
     self,

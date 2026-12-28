@@ -747,3 +747,36 @@ def test_v151_fatal_cuda_unknown_error_recovers_on_cpu_and_survives_poisoned_emp
     assert any("Fatal CUDA error" in ln for ln in logs)
     # Fallback WeSpeaker model must stay on CPU once CUDA context is poisoned
     assert emb_devices_used == ["cpu"]
+
+
+def test_v152_tqdm_list_resets_across_alignment_passes_and_throttles(monkeypatch):
+    """v1.5.2: TqdmList resets 1..N on each whisperx.align() pass and throttles integer-% spam."""
+    events = []
+    monkeypatch.setattr(
+        dnd_transcribe,
+        "report_progress",
+        lambda phase, pct, msg="": events.append((phase, pct, msg)),
+    )
+
+    items = dnd_transcribe.TqdmList(range(652), desc="Aligning", unit="seg")
+    # Pass 1 (text preprocessing) and Pass 2 (GPU forced alignment)
+    assert list(items) == list(range(652))
+    assert list(items) == list(range(652))
+
+    # Empty list must not divide by zero or emit progress events
+    empty_events_start = len(events)
+    assert list(dnd_transcribe.TqdmList([], desc="Aligning", unit="seg")) == []
+    assert len(events) == empty_events_start
+
+    # Both passes throttled (<= 101 updates per pass instead of 652 each)
+    assert len(events) <= 202
+    assert all(phase == "Alignment" for phase, _, _ in events)
+    assert all(0.0 <= pct <= 100.0 for _, pct, _ in events)
+    # Never overflows past 652/652
+    assert not any("/652" in msg and int(msg.split("segment ")[1].split("/")[0]) > 652 for _, _, msg in events)
+    # Pass 1 ends at 652/652 without suffix; Pass 2 ends at 652/652 (pass 2)
+    pass1_msgs = [msg for _, _, msg in events if "(pass 2)" not in msg]
+    pass2_msgs = [msg for _, _, msg in events if "(pass 2)" in msg]
+    assert pass1_msgs[-1] == "Aligning segment 652/652"
+    assert pass2_msgs[0].startswith("Aligning segment 1/652 (pass 2)")
+    assert pass2_msgs[-1] == "Aligning segment 652/652 (pass 2)"
