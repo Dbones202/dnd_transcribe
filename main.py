@@ -108,7 +108,7 @@ def progress(percent: int, message: str = "") -> None:
 
 def status(new_status: str, message: str = "") -> None:
     """Emit a status change badge update (running, completed, failed, cancelled)."""
-    emit({"type": "status", "status": new_status, "message": str(message)})
+    emit({"type": "status", "status": new_status, "value": new_status, "message": str(message)})
 
 
 def result(data: Dict[str, Any]) -> None:

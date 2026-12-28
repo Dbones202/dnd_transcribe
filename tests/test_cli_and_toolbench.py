@@ -648,3 +648,13 @@ def test_r3_4_blank_dry_run_does_not_hide_dry_run_llm(monkeypatch, tmp_path, cap
     })
     assert r_captured["dry_run"] is True
     capsys.readouterr()
+
+
+def test_v151_status_emits_both_status_and_value_for_toolbench_ui(capsys):
+    tb_main.status("failed", "Something failed")
+    tb_main.status("completed", "Done")
+    events = _parse_ldjson(capsys)
+    assert events == [
+        {"type": "status", "status": "failed", "value": "failed", "message": "Something failed"},
+        {"type": "status", "status": "completed", "value": "completed", "message": "Done"},
+    ]

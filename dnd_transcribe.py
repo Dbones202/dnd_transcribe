@@ -122,6 +122,94 @@ def _paths_refer_to_same_file(p1: str, p2: str) -> bool:
     return os.path.normcase(os.path.abspath(p1)) == os.path.normcase(os.path.abspath(p2))
 
 
+def _safe_cuda_empty_cache(torch_module=None) -> bool:
+    """Best-effort torch.cuda.empty_cache() that survives poisoned CUDA contexts."""
+    tmod = torch if torch_module is None else torch_module
+    try:
+        if hasattr(tmod, "cuda") and tmod.cuda.is_available():
+            tmod.cuda.empty_cache()
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _is_cuda_oom(exc: BaseException, torch_module=None) -> bool:
+    """Return True for recoverable PyTorch/PyAnnote out-of-memory errors."""
+    if isinstance(exc, MemoryError):
+        return True
+    tmod = torch if torch_module is None else torch_module
+    oom_cls = getattr(getattr(tmod, "cuda", None), "OutOfMemoryError", None)
+    if oom_cls is not None and isinstance(exc, oom_cls):
+        return True
+    return "out of memory" in str(exc).lower()
+
+
+def _is_cuda_fatal_error(exc: BaseException, torch_module=None) -> bool:
+    """
+    Return True for fatal CUDA/cuDNN driver errors (e.g. cudaErrorUnknown /
+    'fatal : Memory allocation failure' / AcceleratorError) that poison the CUDA
+    context and require immediate CPU fallback instead of another GPU retry.
+    """
+    tmod = torch if torch_module is None else torch_module
+    accel_cls = getattr(tmod, "AcceleratorError", None)
+    if accel_cls is not None and isinstance(exc, accel_cls):
+        return True
+    if type(exc).__name__ == "AcceleratorError":
+        return True
+    msg = str(exc).lower()
+    fatal_markers = (
+        "cuda error",
+        "cudaerror",
+        "memory allocation failure",
+        "device-side assert",
+        "illegal memory access",
+        "cudnn",
+    )
+    return any(marker in msg for marker in fatal_markers)
+
+
+def _select_diarize_batch_sizes(
+    free_vram_bytes: Optional[int] = None,
+    torch_module=None,
+) -> tuple[int, int, Optional[float]]:
+    """
+    Choose VRAM-safe CUDA diarization batch sizes (segmentation, embedding).
+
+    Benchmarked on RTX 5060 Ti (8 GB WDDM):
+      - (64, 32) spikes to 4.14 GiB reserved and thrashes/crashes (cudaErrorUnknown)
+        under desktop VRAM pressure.
+      - (32, 16) runs ~2.2x faster at 1.46-1.97 GiB reserved with generous headroom.
+    Adapts downward automatically when live free VRAM is tight, while honoring
+    explicit DIARIZE_SEGMENTATION_BATCH_SIZE / DIARIZE_EMBEDDING_BATCH_SIZE overrides.
+    """
+    tmod = torch if torch_module is None else torch_module
+    free_gib: Optional[float] = None
+    if free_vram_bytes is not None:
+        try:
+            free_gib = max(0.0, float(free_vram_bytes) / (1024 ** 3))
+        except Exception:
+            free_gib = None
+    else:
+        try:
+            if hasattr(tmod, "cuda") and tmod.cuda.is_available() and hasattr(tmod.cuda, "mem_get_info"):
+                free_b, _ = tmod.cuda.mem_get_info()
+                free_gib = max(0.0, float(free_b) / (1024 ** 3))
+        except Exception:
+            free_gib = None
+
+    if free_gib is None or free_gib >= 3.5:
+        default_seg, default_emb = 32, 16
+    elif free_gib >= 2.0:
+        default_seg, default_emb = 16, 8
+    else:
+        default_seg, default_emb = 8, 4
+
+    seg_bs = _env_int("DIARIZE_SEGMENTATION_BATCH_SIZE", default_seg, min_val=1)
+    emb_bs = _env_int("DIARIZE_EMBEDDING_BATCH_SIZE", default_emb, min_val=1)
+    return seg_bs, emb_bs, free_gib
+
+
 def _interruptible_sleep(
     wait_s: float,
     sleep_fn=time.sleep,
@@ -2158,8 +2246,7 @@ def run_dnd_session(
 
     del model
     gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    _safe_cuda_empty_cache()
 
     if _is_cancelled(cancellation_token):
         return _abort_cancelled()
@@ -2173,8 +2260,7 @@ def run_dnd_session(
 
     del model_a
     gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    _safe_cuda_empty_cache()
 
     # Prepare output paths & save pre-diarization raw checkpoint so ASR+alignment work is never lost
     orig_name = os.path.basename(file_path)
@@ -2224,21 +2310,27 @@ def run_dnd_session(
     if _is_cancelled(cancellation_token):
         return _abort_cancelled(raw_path=actual_checkpoint_path, checkpoint_path=actual_checkpoint_path)
 
-    # 3. Diarize (with optional speaker count hints, batch tuning, OOM recovery, embeddings & progress)
-    def _is_cuda_oom(exc: BaseException) -> bool:
-        if isinstance(exc, MemoryError):
-            return True
-        oom_cls = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None)
-        if oom_cls is not None and isinstance(exc, oom_cls):
-            return True
-        return "out of memory" in str(exc).lower()
+    # 3. Diarize (with VRAM-aware batch sizing, stage cache flush, OOM/CUDA-error recovery, embeddings & progress)
+    cuda_poisoned = False
 
-    def _call_diarize_with_compat(d_model):
+    def _call_diarize_with_compat(d_model, on_cuda: bool = False):
+        stage_flushed = [False]
+        last_reported_int = [-1]
+
+        def _diarize_progress(pct: float):
+            if on_cuda and not stage_flushed[0] and pct >= 50.0:
+                stage_flushed[0] = True
+                _safe_cuda_empty_cache()
+            int_pct = int(pct)
+            if int_pct > last_reported_int[0] or pct >= 100.0:
+                last_reported_int[0] = int_pct
+                report_progress("Diarization", pct, f"Diarizing audio ({int_pct}%)...")
+
         diarize_kwargs = {
             "min_speakers": min_speakers,
             "max_speakers": max_speakers,
             "return_embeddings": True,
-            "progress_callback": lambda pct: report_progress("Diarization", pct, f"Diarizing audio ({int(pct)}%)..."),
+            "progress_callback": _diarize_progress,
         }
         try:
             return d_model(audio, **diarize_kwargs)
@@ -2258,38 +2350,54 @@ def run_dnd_session(
         if device_diarize == "cpu":
             log_metric(">> Running Diarization on CPU...")
         diarize_model = whisperx.diarize.DiarizationPipeline(token=HF_TOKEN, device=device_diarize)
-        seg_bs = _env_int("DIARIZE_SEGMENTATION_BATCH_SIZE", 64, min_val=1)
-        emb_bs = _env_int("DIARIZE_EMBEDDING_BATCH_SIZE", 32, min_val=1)
-        if device_diarize != "cpu" and cudnn_ok and hasattr(diarize_model, "model"):
+        seg_bs, emb_bs, free_gib = _select_diarize_batch_sizes()
+        if device_diarize != "cpu" and hasattr(diarize_model, "model"):
             if hasattr(diarize_model.model, "segmentation_batch_size"):
                 diarize_model.model.segmentation_batch_size = seg_bs
             if hasattr(diarize_model.model, "embedding_batch_size"):
                 diarize_model.model.embedding_batch_size = emb_bs
-            log_metric(f"[Diarization] CUDA batch sizes set: segmentation={seg_bs}, embedding={emb_bs}")
+            vram_note = f" (free VRAM: {free_gib:.2f} GiB)" if free_gib is not None else ""
+            log_metric(f"[Diarization] CUDA batch sizes set: segmentation={seg_bs}, embedding={emb_bs}{vram_note}")
 
         oom_step1 = False
-        oom_step1_msg = ""
+        fatal_cuda_step1 = False
+        step1_err_msg = ""
         try:
-            diarize_out = _call_diarize_with_compat(diarize_model)
+            diarize_out = _call_diarize_with_compat(diarize_model, on_cuda=(device_diarize != "cpu"))
         except Exception as diarize_err:
-            if device_diarize != "cpu" and _is_cuda_oom(diarize_err):
+            if device_diarize != "cpu" and _is_cuda_fatal_error(diarize_err):
+                fatal_cuda_step1 = True
+                cuda_poisoned = True
+                step1_err_msg = f"{type(diarize_err).__name__}: {diarize_err}"
+            elif device_diarize != "cpu" and _is_cuda_oom(diarize_err):
                 oom_step1 = True
-                oom_step1_msg = f"{type(diarize_err).__name__}: {diarize_err}"
+                step1_err_msg = f"{type(diarize_err).__name__}: {diarize_err}"
             else:
                 raise
 
-        if oom_step1:
+        if fatal_cuda_step1:
+            # CUDA context is poisoned after cudaErrorUnknown / driver allocation failure —
+            # skip doomed CUDA retries and recover directly on CPU.
+            log_metric(
+                f"[Diarization WARNING] Fatal CUDA error ({step1_err_msg}); "
+                "CUDA context is unusable — falling back directly to CPU diarization..."
+            )
+            del diarize_model
+            gc.collect()
+            _safe_cuda_empty_cache()
+            diarize_model = whisperx.diarize.DiarizationPipeline(token=HF_TOKEN, device="cpu")
+            diarize_out = _call_diarize_with_compat(diarize_model, on_cuda=False)
+        elif oom_step1:
             # Retry OUTSIDE except block so Python releases exception-frame refs to GPU tensors first
             gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            _safe_cuda_empty_cache()
 
             oom_recovered = False
-            if max(seg_bs, emb_bs) > 16 and hasattr(diarize_model, "model"):
-                retry_seg = min(seg_bs, 16)
-                retry_emb = min(emb_bs, 16)
+            retry_seg = 16 if seg_bs > 16 else max(8, seg_bs // 2)
+            retry_emb = 16 if emb_bs > 16 else max(4, emb_bs // 2)
+            if (retry_seg < seg_bs or retry_emb < emb_bs) and hasattr(diarize_model, "model"):
                 log_metric(
-                    f"[Diarization WARNING] CUDA OOM ({oom_step1_msg}) with "
+                    f"[Diarization WARNING] CUDA OOM ({step1_err_msg}) with "
                     f"segmentation={seg_bs}, embedding={emb_bs}. "
                     f"Cleared cache and retrying with segmentation={retry_seg}, embedding={retry_emb}..."
                 )
@@ -2301,10 +2409,14 @@ def run_dnd_session(
                 oom_step2 = False
                 oom_step2_msg = ""
                 try:
-                    diarize_out = _call_diarize_with_compat(diarize_model)
+                    diarize_out = _call_diarize_with_compat(diarize_model, on_cuda=True)
                     oom_recovered = True
                 except Exception as retry_err:
-                    if _is_cuda_oom(retry_err):
+                    if _is_cuda_fatal_error(retry_err):
+                        cuda_poisoned = True
+                        oom_step2 = True
+                        oom_step2_msg = f"{type(retry_err).__name__}: {retry_err}"
+                    elif _is_cuda_oom(retry_err):
                         oom_step2 = True
                         oom_step2_msg = f"{type(retry_err).__name__}: {retry_err}"
                     else:
@@ -2312,17 +2424,16 @@ def run_dnd_session(
 
                 if oom_step2:
                     log_metric(
-                        f"[Diarization WARNING] CUDA OOM persists ({oom_step2_msg}) after reduced batch retry."
+                        f"[Diarization WARNING] CUDA failure persists ({oom_step2_msg}) after reduced batch retry."
                     )
 
             if not oom_recovered:
                 log_metric("[Diarization WARNING] Falling back to CPU diarization...")
                 del diarize_model
                 gc.collect()
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
+                _safe_cuda_empty_cache()
                 diarize_model = whisperx.diarize.DiarizationPipeline(token=HF_TOKEN, device="cpu")
-                diarize_out = _call_diarize_with_compat(diarize_model)
+                diarize_out = _call_diarize_with_compat(diarize_model, on_cuda=False)
 
         if isinstance(diarize_out, tuple) and len(diarize_out) == 2:
             diarize_segments, speaker_embeddings = diarize_out
@@ -2331,8 +2442,7 @@ def run_dnd_session(
 
     del diarize_model
     gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    _safe_cuda_empty_cache()
 
     if _is_cancelled(cancellation_token):
         return _abort_cancelled(raw_path=actual_checkpoint_path, checkpoint_path=actual_checkpoint_path)
@@ -2368,7 +2478,7 @@ def run_dnd_session(
             emb_model = Model.from_pretrained("pyannote/wespeaker-voxceleb-resnet34-LM", use_auth_token=hf_token_lib)
             if not emb_model:
                 emb_model = Model.from_pretrained("pyannote/embedding", use_auth_token=hf_token_lib)
-            device_emb = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            device_emb = torch.device("cpu" if cuda_poisoned or not torch.cuda.is_available() else "cuda")
             emb_model.to(device_emb)
             emb_inference = Inference(emb_model, window="whole")
             return emb_inference
@@ -2637,8 +2747,7 @@ def run_dnd_session(
                 emb_model = None
             if need_cleanup:
                 gc.collect()
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
+                _safe_cuda_empty_cache()
 
         # Always apply any speaker labels collected so far, even if a later speaker errored or was cancelled
         for seg in final_result["segments"]:
