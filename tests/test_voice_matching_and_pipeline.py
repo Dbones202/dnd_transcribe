@@ -399,6 +399,12 @@ def _install_cuda_diarizer_mocks(monkeypatch, tmp_path, call_behavior):
     monkeypatch.setattr(dnd_transcribe, "load_and_normalize_audio", lambda *a, **k: fake_audio)
     monkeypatch.setattr(dnd_transcribe.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(dnd_transcribe.torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(
+        dnd_transcribe.torch.cuda,
+        "mem_get_info",
+        lambda *a, **k: (6 * 1024 ** 3, 8 * 1024 ** 3),
+        raising=False,
+    )
 
     class FakeASRModel:
         def transcribe(self, audio, batch_size=None, language="en"):
@@ -446,7 +452,7 @@ def _install_cuda_diarizer_mocks(monkeypatch, tmp_path, call_behavior):
     return audio_file, state
 
 
-def test_p1_7_cuda_diarization_default_batch_sizes_64_and_32(monkeypatch, tmp_path):
+def test_p1_7_cuda_diarization_default_batch_sizes_32_and_16(monkeypatch, tmp_path):
     audio_file, state = _install_cuda_diarizer_mocks(
         monkeypatch,
         tmp_path,
@@ -461,10 +467,10 @@ def test_p1_7_cuda_diarization_default_batch_sizes_64_and_32(monkeypatch, tmp_pa
     )
     assert res["cancelled"] is False
     assert len(state["calls"]) == 1
-    assert state["calls"][0] == {"device": "cuda", "seg_bs": 64, "emb_bs": 32}
+    assert state["calls"][0] == {"device": "cuda", "seg_bs": 32, "emb_bs": 16}
 
 
-def test_p1_7_cuda_oom_retries_at_16_and_succeeds(monkeypatch, tmp_path):
+def test_p1_7_cuda_oom_retries_at_reduced_batch_and_succeeds(monkeypatch, tmp_path):
     def behavior(d, calls, audio, kw):
         if len(calls) == 1:
             raise RuntimeError("CUDA out of memory.")
@@ -480,13 +486,13 @@ def test_p1_7_cuda_oom_retries_at_16_and_succeeds(monkeypatch, tmp_path):
     )
     assert res["cancelled"] is False
     assert state["calls"] == [
-        {"device": "cuda", "seg_bs": 64, "emb_bs": 32},
-        {"device": "cuda", "seg_bs": 16, "emb_bs": 16},
+        {"device": "cuda", "seg_bs": 32, "emb_bs": 16},
+        {"device": "cuda", "seg_bs": 16, "emb_bs": 8},
     ]
     assert len(state["instances"]) == 1
 
 
-def test_p1_7_cuda_oom_both_32_and_16_falls_back_to_cpu(monkeypatch, tmp_path):
+def test_p1_7_cuda_oom_both_attempts_falls_back_to_cpu(monkeypatch, tmp_path):
     def behavior(d, calls, audio, kw):
         if d.device == "cuda":
             raise RuntimeError("CUDA out of memory.")
@@ -501,8 +507,8 @@ def test_p1_7_cuda_oom_both_32_and_16_falls_back_to_cpu(monkeypatch, tmp_path):
         speaker_identify_cb=lambda **k: "",
     )
     assert res["cancelled"] is False
-    assert state["calls"][0] == {"device": "cuda", "seg_bs": 64, "emb_bs": 32}
-    assert state["calls"][1] == {"device": "cuda", "seg_bs": 16, "emb_bs": 16}
+    assert state["calls"][0] == {"device": "cuda", "seg_bs": 32, "emb_bs": 16}
+    assert state["calls"][1] == {"device": "cuda", "seg_bs": 16, "emb_bs": 8}
     assert state["calls"][2]["device"] == "cpu"
     assert [inst.device for inst in state["instances"]] == ["cuda", "cpu"]
 
@@ -598,15 +604,15 @@ def test_r2_1_pyannote_memory_error_triggers_full_oom_recovery_ladder(monkeypatc
     )
     assert res["cancelled"] is False
     assert is_oom_results == [True, True]
-    assert state["calls"][0] == {"device": "cuda", "seg_bs": 64, "emb_bs": 32}
-    assert state["calls"][1] == {"device": "cuda", "seg_bs": 16, "emb_bs": 16}
+    assert state["calls"][0] == {"device": "cuda", "seg_bs": 32, "emb_bs": 16}
+    assert state["calls"][1] == {"device": "cuda", "seg_bs": 16, "emb_bs": 8}
     assert state["calls"][2]["device"] == "cpu"
     assert [inst.device for inst in state["instances"]] == ["cuda", "cpu"]
     assert any("CUDA OOM (MemoryError:" in line for line in logs)
     assert any("Falling back to CPU diarization" in line for line in logs)
 
 
-def test_r2_1_segmentation_only_oom_triggers_retry_at_16_16(monkeypatch, tmp_path):
+def test_r2_1_segmentation_only_oom_triggers_retry_at_reduced_batch(monkeypatch, tmp_path):
     monkeypatch.setenv("DIARIZE_SEGMENTATION_BATCH_SIZE", "64")
     monkeypatch.setenv("DIARIZE_EMBEDDING_BATCH_SIZE", "16")
 
@@ -626,6 +632,118 @@ def test_r2_1_segmentation_only_oom_triggers_retry_at_16_16(monkeypatch, tmp_pat
     assert res["cancelled"] is False
     assert state["calls"] == [
         {"device": "cuda", "seg_bs": 64, "emb_bs": 16},
-        {"device": "cuda", "seg_bs": 16, "emb_bs": 16},
+        {"device": "cuda", "seg_bs": 16, "emb_bs": 8},
     ]
     assert len(state["instances"]) == 1
+
+
+# ---------------------------------------------------------------------------
+# v1.5.1: Adaptive VRAM batch sizing, 50% stage cache flush, & cudaErrorUnknown recovery
+# ---------------------------------------------------------------------------
+
+def test_v151_select_diarize_batch_sizes_adapts_to_free_vram_and_env(monkeypatch):
+    gib = 1024 ** 3
+    assert dnd_transcribe._select_diarize_batch_sizes(free_vram_bytes=int(5.0 * gib))[:2] == (32, 16)
+    assert dnd_transcribe._select_diarize_batch_sizes(free_vram_bytes=int(3.5 * gib))[:2] == (32, 16)
+    assert dnd_transcribe._select_diarize_batch_sizes(free_vram_bytes=int(2.5 * gib))[:2] == (16, 8)
+    assert dnd_transcribe._select_diarize_batch_sizes(free_vram_bytes=int(1.2 * gib))[:2] == (8, 4)
+
+    monkeypatch.setenv("DIARIZE_SEGMENTATION_BATCH_SIZE", "48")
+    monkeypatch.setenv("DIARIZE_EMBEDDING_BATCH_SIZE", "12")
+    assert dnd_transcribe._select_diarize_batch_sizes(free_vram_bytes=int(1.2 * gib))[:2] == (48, 12)
+
+
+def test_v151_diarization_flushes_cuda_cache_once_at_50_pct_and_throttles_progress(monkeypatch, tmp_path):
+    cache_flushes = {"count": 0}
+    diarize_progress_events = []
+
+    def behavior(d, calls, audio, kw):
+        cb = kw["progress_callback"]
+        for pct in (10.1, 10.4, 10.9, 49.5, 50.0, 50.2, 75.0, 100.0):
+            cb(pct)
+        return ([], {"SPEAKER_00": unit_vector([1, 0]), "SPEAKER_01": unit_vector([0, 1])})
+
+    audio_file, _ = _install_cuda_diarizer_mocks(monkeypatch, tmp_path, behavior)
+    # Count only empty_cache calls during diarization
+    orig_flush = dnd_transcribe._safe_cuda_empty_cache
+
+    def counting_flush(torch_module=None):
+        cache_flushes["count"] += 1
+        return True
+
+    monkeypatch.setattr(dnd_transcribe, "_safe_cuda_empty_cache", counting_flush)
+
+    def prog_cb(phase, pct, msg):
+        if phase == "Diarization" and "Diarizing audio" in msg:
+            diarize_progress_events.append(int(pct))
+
+    res = dnd_transcribe.run_dnd_session(
+        audio_path=str(audio_file),
+        skip_llm=True,
+        device_diarize="cuda",
+        output_dir=str(tmp_path / "out"),
+        progress_cb=prog_cb,
+        speaker_identify_cb=lambda **k: "",
+    )
+    assert res["cancelled"] is False
+    # 10.1/10.4/10.9 collapsed to single 10; 50.0/50.2 collapsed to single 50
+    assert diarize_progress_events == [10, 49, 50, 75, 100]
+    # Flushed after ASR, after Align, once at 50% stage boundary, and after Diarization
+    assert cache_flushes["count"] >= 4
+
+
+def test_v151_fatal_cuda_unknown_error_recovers_on_cpu_and_survives_poisoned_empty_cache(monkeypatch, tmp_path):
+    cuda_poisoned_sim = {"poisoned": False}
+    emb_devices_used = []
+
+    def behavior(d, calls, audio, kw):
+        if d.device == "cuda":
+            cuda_poisoned_sim["poisoned"] = True
+            raise RuntimeError(
+                "CUDA error: unknown error\n"
+                "Search for `cudaErrorUnknown' in https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__TYPES.html"
+            )
+        # CPU recovery succeeds without embeddings so fallback WeSpeaker path is also exercised
+        return ([], None)
+
+    audio_file, state = _install_cuda_diarizer_mocks(monkeypatch, tmp_path, behavior)
+
+    def poisoned_empty_cache():
+        if cuda_poisoned_sim["poisoned"]:
+            raise RuntimeError("CUDA error: unknown error")
+
+    monkeypatch.setattr(dnd_transcribe.torch.cuda, "empty_cache", poisoned_empty_cache)
+
+    class FakeEmbModel:
+        def to(self, dev):
+            emb_devices_used.append(str(dev))
+            return self
+
+    class FakeInference:
+        def __init__(self, model, window="whole"):
+            pass
+
+        def __call__(self, inp):
+            return unit_vector([1.0, 0.0, 0.0, 0.0])
+
+    fake_pyannote = types.ModuleType("pyannote.audio")
+    fake_pyannote.Model = types.SimpleNamespace(from_pretrained=lambda *a, **k: FakeEmbModel())
+    fake_pyannote.Inference = FakeInference
+    monkeypatch.setitem(sys.modules, "pyannote.audio", fake_pyannote)
+
+    logs = []
+    res = dnd_transcribe.run_dnd_session(
+        audio_path=str(audio_file),
+        skip_llm=True,
+        device_diarize="cuda",
+        output_dir=str(tmp_path / "out"),
+        log_cb=logs.append,
+        speaker_identify_cb=lambda **k: "",
+    )
+    assert res["cancelled"] is False
+    # Skipped doomed second CUDA attempt: 1 CUDA call -> immediate CPU fallback
+    assert [c["device"] for c in state["calls"]] == ["cuda", "cpu"]
+    assert [inst.device for inst in state["instances"]] == ["cuda", "cpu"]
+    assert any("Fatal CUDA error" in ln for ln in logs)
+    # Fallback WeSpeaker model must stay on CPU once CUDA context is poisoned
+    assert emb_devices_used == ["cpu"]

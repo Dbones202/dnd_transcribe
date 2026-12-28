@@ -174,7 +174,7 @@ The script scans the markdown file, extracts audio segments where named speakers
 * **Concurrent Gemini Batching**: Dispatches up to `4` parallel structured-JSON batches (`GEMINI_CONCURRENCY`, `GEMINI_BATCH_SIZE=250`) while preserving exact deterministic line order, retrying transient `429`/`500`/`502`/`503`/`504` and connection drops, and saving partial progress safely (`*_refined_partial.md`) without overwriting complete files on mid-run aborts.
 * **cuDNN Self-Test**: Replaces the hardcoded cuDNN disable with a lazy startup `Conv1d`/`Conv2d`/`LSTM` probe (verified passing on RTX 5060 Ti `sm_120` with cuDNN 9.20; override with `DND_DISABLE_CUDNN=1`).
 * **Single-Pass FFmpeg Pipe**: Streams `dynaudnorm` directly into 16 kHz mono PCM memory (`np.frombuffer`) with zero intermediate 1 GB temp WAV.
-* **WhisperX & Diarization Defaults**: Uses `int8_float16` (`WHISPER_COMPUTE_TYPE`), `batch_size=16` (`WHISPER_BATCH_SIZE`), `beam_size=2` (`WHISPER_BEAM_SIZE`), diarization `segmentation_batch_size=64` / `embedding_batch_size=32` with automatic CUDA OOM recovery (`16 -> CPU`), and reuses diarization WeSpeaker embeddings directly.
+* **WhisperX & Diarization Defaults**: Uses `int8_float16` (`WHISPER_COMPUTE_TYPE`), `batch_size=16` (`WHISPER_BATCH_SIZE`), `beam_size=2` (`WHISPER_BEAM_SIZE`), VRAM-adaptive diarization batch sizes (`segmentation=32` / `embedding=16` with >=3.5 GiB free VRAM, auto-scaling to `16/8` or `8/4` under tight VRAM, flushing CUDA cache at the 50% stage transition, and automatic OOM / fatal CUDA error recovery to CPU), and reuses diarization WeSpeaker embeddings directly.
 
 ### Commands & Options
 * **Standard Transcription (Local LM Studio by default)**:

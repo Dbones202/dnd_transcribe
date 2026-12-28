@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.1] - 2026-12-28
+
+### Fixed
+- **Diarization `CUDA error: unknown error` (`fatal : Memory allocation failure`) on 8 GB GPUs (`dnd_transcribe.py`):**
+  - Replaced aggressive static `segmentation=64, embedding=32` CUDA defaults (which spiked reserved VRAM to `4.14 GiB` at the 50% `segmentation -> embeddings` transition and triggered Windows WDDM thrashing / `cudaErrorUnknown` on RTX 5060 Ti 8 GB) with adaptive VRAM-aware `_select_diarize_batch_sizes()` defaulting to **`segmentation=32, embedding=16`** (`1.46–1.97 GiB` peak reserved VRAM, measured **2.26× faster** on RTX 5060 Ti) and automatically scaling down to `(16, 8)` below `3.5 GiB` free VRAM or `(8, 4)` below `2.0 GiB` (while honoring explicit `DIARIZE_SEGMENTATION_BATCH_SIZE` / `DIARIZE_EMBEDDING_BATCH_SIZE` overrides).
+  - Flushes PyTorch's CUDA caching allocator once at the 50% `segmentation -> embeddings` stage boundary via `_safe_cuda_empty_cache()`, freeing cached segmentation buffers before WeSpeaker embeddings allocate.
+  - Added `_is_cuda_fatal_error()` detecting `cudaErrorUnknown` / `AcceleratorError` / `memory allocation failure` / cuDNN driver faults so poisoned CUDA contexts bypass doomed GPU retries, survive `empty_cache()` cleanup errors via `_safe_cuda_empty_cache()`, fall back directly to CPU diarization, and keep fallback WeSpeaker embedding inference on CPU.
+  - Throttled duplicate integer-percent diarization progress updates to prevent thousands of redundant log lines during long sessions.
+- **Tool Bench `[STATUS] Execution undefined` (`main.py`):**
+  - Updated `status()` IPC payloads to emit both `"status"` and `"value"` fields so Tool Bench's live execution monitor displays `running` / `completed` / `failed` / `cancelled` cleanly while preserving backward compatibility.
+
+### Testing
+- Expanded offline `pytest` suite to **153 passed, 0 failed**, adding regression tests for VRAM-adaptive diarization batch sizing, 50% stage cache flushing + progress throttling, fatal `cudaErrorUnknown` CPU recovery with poisoned `empty_cache()`, and Tool Bench `status` payload fields.
+
 ## [1.5.0] - 2026-12-25
 
 ### Added
